@@ -601,12 +601,16 @@ the fixed build, installed, same lesson, gemma4:12b with screenshots
   renames) produces the events and routines the tests replay is unchecked,
   as is the 5 s poll's cost on a large folder.
 
-- Recording a real lesson: Screen Recording, Microphone, and Accessibility
-  were granted to the earlier ad-hoc build (`permissions.ready: true`), but
-  reinstalling the merged picker build reset those grants. No lesson was
-  recorded in this pass, so Watch this and the capsule, a lesson's real
-  transcript and click names, and the Skills pane opening on its own after a
-  lesson were not run.
+- Recording a real lesson: Microphone and Accessibility were regranted to the
+  installed 3.4.0 build, after which `hex status --json` reported
+  `permissions.ready: true`, `listener.status: "Enabled"`, and
+  `hex window show skills` opened the Skills pane. The person reported that
+  the recording capsule appeared and a lesson was stopped, but no new
+  `.scrawl` bundle or `.apprentice-lesson.json` was written (the newest stayed
+  `1795862657522.scrawl` from Nov 28) and no lesson card was observed. The
+  live attempt was stopped, so Watch and learn's capsule-to-lesson handoff, a
+  lesson's real transcript and click names, and the pane opening on its own
+  after a lesson remain unverified.
 - The earlier Apple Intelligence draft wrote "Why: not answered" for skipped
   questions. That was fixed in this pass: the question stays and only an
   answered `Why:` line is written. The change was checked in
