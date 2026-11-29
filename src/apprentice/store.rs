@@ -6,6 +6,24 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Where a draft's text and pictures came from. Kept beside the skill so a
+/// person can see what the model read before they approve it.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provenance {
+    pub lesson_id: String,
+    pub lesson_created_ms: u64,
+    pub model: String,
+    pub included_lines: Vec<String>,
+    /// Counts only: the lines themselves are never copied into a draft or
+    /// skill when the person leaves them out.
+    pub excluded_lines: usize,
+    pub included_frames: Vec<String>,
+    /// Counts only: frame labels and images left out are never copied.
+    pub excluded_frames: usize,
+    pub drafted_ms: u64,
+}
+
 /// A skill the model drafted, waiting for the person to approve it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +35,9 @@ pub struct Draft {
     /// depends on its recording.
     #[serde(skip)]
     pub evidence_text: String,
+    /// What the person let the model read, if the draft came from a lesson.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
 }
 
 /// What to do when an approved skill's slug already exists.
@@ -122,6 +143,14 @@ impl Store {
         Self::private_dir(&dir)?;
         let json = serde_json::to_vec_pretty(draft).map_err(|e| StoreError::Io(e.to_string()))?;
         Self::write(&dir.join("evidence.txt"), draft.evidence_text.as_bytes())?;
+        let provenance_path = dir.join("provenance.json");
+        if let Some(provenance) = &draft.provenance {
+            let json =
+                serde_json::to_vec_pretty(provenance).map_err(|e| StoreError::Io(e.to_string()))?;
+            Self::write(&provenance_path, &json)?;
+        } else if provenance_path.exists() {
+            fs::remove_file(&provenance_path).map_err(|e| StoreError::Io(e.to_string()))?;
+        }
         Self::write(&dir.join("draft.json"), &json)
     }
 
@@ -130,6 +159,13 @@ impl Store {
         let mut draft: Draft =
             serde_json::from_slice(&fs::read(dir.join("draft.json")).ok()?).ok()?;
         draft.evidence_text = fs::read_to_string(dir.join("evidence.txt")).unwrap_or_default();
+        // The record in `draft.json` is authoritative once written; the
+        // separate file only recovers drafts from before it was there.
+        if draft.provenance.is_none() {
+            draft.provenance =
+                serde_json::from_slice(&fs::read(dir.join("provenance.json")).unwrap_or_default())
+                    .ok();
+        }
         Some(draft)
     }
 
@@ -189,6 +225,7 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let draft = self.read_draft(id).ok_or(StoreError::NotFound)?;
+        let provenance = draft.provenance.clone();
         let mut skill = draft.skill;
         let wanted = folder_slug(&skill.slug);
         let exists = self.root.join(&wanted).join("skill.json").exists();
@@ -211,6 +248,18 @@ impl Store {
             }
         }
         self.write_skill(&skill)?;
+        let provenance_path = self.root.join(&skill.slug).join("provenance.json");
+        match provenance {
+            Some(provenance) => {
+                let json = serde_json::to_vec_pretty(&provenance)
+                    .map_err(|e| StoreError::Io(e.to_string()))?;
+                Self::write(&provenance_path, &json)?;
+            }
+            None if provenance_path.exists() => {
+                fs::remove_file(&provenance_path).map_err(|e| StoreError::Io(e.to_string()))?;
+            }
+            None => {}
+        }
         let _ = fs::remove_dir_all(self.drafts_dir().join(id));
         events::emit(ApprenticeAction::SkillApproved, &skill.slug, None);
         Ok(Approved {
@@ -261,7 +310,20 @@ impl Store {
         if !safe_name(slug) || !self.root.join(slug).join("skill.json").is_file() {
             return Err(StoreError::NotFound);
         }
-        Ok(fs::remove_dir_all(self.root.join(slug))?)
+        Ok(move_to_trash(&self.root.join(slug))?)
+    }
+
+    /// The folder a skill's files live in, for a person to copy or inspect.
+    pub fn skill_dir(&self, slug: &str) -> Option<PathBuf> {
+        safe_name(slug)
+            .then(|| self.root.join(slug))
+            .filter(|dir| dir.join("skill.json").is_file())
+    }
+
+    /// The provenance an approved skill kept, when it came from a lesson.
+    pub fn provenance(&self, slug: &str) -> Option<Provenance> {
+        let bytes = fs::read(self.skill_dir(slug)?.join("provenance.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 }
 
@@ -371,6 +433,7 @@ mod tests {
             lesson_id: "lesson-1".into(),
             skill: skill(name),
             evidence_text: "00:01 clicked Save".into(),
+            provenance: None,
         }
     }
 
@@ -495,9 +558,63 @@ mod tests {
         let mut ghost = skill("Ghost");
         ghost.slug = "ghost".into();
         assert_eq!(store.save_edit(ghost), Err(StoreError::NotFound));
+        let folder = t.0.join("file-invoice");
         store.delete_skill("file-invoice").unwrap();
         assert!(store.skills().is_empty());
+        assert!(!folder.exists());
+        assert!(trashed(&folder), "a deleted skill goes to the Trash");
         assert!(store.delete_skill("drafts").is_err());
+    }
+
+    #[test]
+    fn provenance_round_trips_into_the_approved_skill() {
+        let t = Temp::new("provenance");
+        let store = t.store();
+        let mut draft = draft("1-aaaa", "File invoice");
+        draft.provenance = Some(Provenance {
+            lesson_id: "lesson-1".into(),
+            lesson_created_ms: 1_000,
+            model: "ollama:gemma4:12b".into(),
+            included_lines: vec!["l000001".into()],
+            excluded_lines: 1,
+            included_frames: vec![],
+            excluded_frames: 1,
+            drafted_ms: 2_000,
+        });
+        store.save_draft(&draft).unwrap();
+        let saved = store.drafts().remove(0);
+        assert_eq!(saved.provenance, draft.provenance);
+        assert!(t.0.join("drafts/1-aaaa/provenance.json").is_file());
+        store.approve("1-aaaa", None).unwrap();
+        assert_eq!(
+            store.provenance("file-invoice"),
+            draft.provenance,
+            "the approved skill keeps what the draft read"
+        );
+    }
+
+    #[test]
+    fn saving_without_provenance_clears_an_older_record() {
+        let t = Temp::new("provenance-stale");
+        let store = t.store();
+        let mut draft = draft("1-aaaa", "File invoice");
+        draft.provenance = Some(Provenance {
+            lesson_id: "lesson-1".into(),
+            lesson_created_ms: 1_000,
+            model: "ollama:gemma4:12b".into(),
+            included_lines: vec!["l000001".into()],
+            excluded_lines: 1,
+            included_frames: vec![],
+            excluded_frames: 1,
+            drafted_ms: 2_000,
+        });
+        store.save_draft(&draft).unwrap();
+        assert!(t.0.join("drafts/1-aaaa/provenance.json").is_file());
+
+        draft.provenance = None;
+        store.save_draft(&draft).unwrap();
+        assert!(!t.0.join("drafts/1-aaaa/provenance.json").exists());
+        assert!(store.drafts().remove(0).provenance.is_none());
     }
 
     #[test]
@@ -511,6 +628,10 @@ mod tests {
         assert_eq!(mode("drafts/1-aaaa"), 0o700);
         assert_eq!(mode("drafts/1-aaaa/draft.json"), 0o600);
         assert_eq!(mode("drafts/1-aaaa/evidence.txt"), 0o600);
+        let mut with_provenance = draft("2-bbbb", "Second");
+        with_provenance.provenance = Some(Provenance::default());
+        store.save_draft(&with_provenance).unwrap();
+        assert_eq!(mode("drafts/2-bbbb/provenance.json"), 0o600);
         store.approve("1-aaaa", None).unwrap();
         assert_eq!(mode("file-invoice"), 0o700);
         assert_eq!(mode("file-invoice/skill.json"), 0o600);

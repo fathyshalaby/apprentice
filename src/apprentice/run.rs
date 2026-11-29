@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::draft::{ParseError, instructions, merge_prompt, parse, schema, segment_prompt};
 use super::events::{self, ApprenticeAction};
-use super::evidence::{self, Evidence, Limits, Segment};
+use super::evidence::{self, Evidence, Exclusions, Limits, Segment};
 use super::lessons::Lesson;
 use super::ollama::{self, ModelError};
 use super::skill::Skill;
@@ -67,6 +67,7 @@ pub fn draft(
     choice: &ModelChoice,
     url: &str,
     cancel: Arc<AtomicBool>,
+    exclusions: Exclusions,
 ) -> mpsc::Receiver<Progress> {
     let (events, received) = mpsc::channel();
     if !crate::labs::watch_and_learn() {
@@ -80,7 +81,17 @@ pub fn draft(
     let failed = events.clone();
     let spawned = thread::Builder::new()
         .name("apprentice-draft".into())
-        .spawn(move || job(&lesson, choice, &url, &cancel, deadline, &events));
+        .spawn(move || {
+            job(
+                &lesson,
+                choice,
+                &url,
+                &cancel,
+                &exclusions,
+                deadline,
+                &events,
+            )
+        });
     if let Err(error) = spawned {
         tracing::warn!(%error, "could not start drafting");
         let _ = failed.send(Progress::Failed(
@@ -98,6 +109,7 @@ fn job(
     choice: ModelChoice,
     url: &str,
     cancel: &AtomicBool,
+    exclusions: &Exclusions,
     deadline: Instant,
     events: &Sender<Progress>,
 ) {
@@ -111,16 +123,38 @@ fn job(
             return;
         }
     };
-    match evidence::build(lesson, &limits) {
-        Ok(evidence) => drive(
-            evidence,
-            model.as_ref(),
-            limits.frames_per_segment,
-            &lesson.id,
-            cancel,
-            deadline,
-            events,
-        ),
+    match evidence::build(lesson, &limits, exclusions) {
+        Ok(evidence) => {
+            let frame_ids: Vec<&str> = evidence
+                .segments
+                .iter()
+                .flat_map(|segment| segment.frames.iter().map(|frame| frame.id.as_str()))
+                .collect();
+            tracing::debug!(
+                total_lines = evidence.lines.len(),
+                total_frames = evidence.frames.len(),
+                included_lines = evidence.provenance.lines_included,
+                included_frames = evidence.provenance.frames_included,
+                ?frame_ids,
+                "lesson evidence prepared for a draft"
+            );
+            if !exclusions.is_empty() {
+                tracing::info!(
+                    excluded_lines = evidence.provenance.lines_excluded,
+                    excluded_frames = evidence.provenance.frames_excluded,
+                    "a draft skipped evidence left out in review"
+                );
+            }
+            drive(
+                evidence,
+                model.as_ref(),
+                limits.frames_per_segment,
+                &lesson.id,
+                cancel,
+                deadline,
+                events,
+            );
+        }
         // The one way a build fails: the lesson's bundle is gone.
         Err(reason) => {
             tracing::warn!(lesson = %lesson.id, %reason, "could not read a lesson");
@@ -361,6 +395,9 @@ mod tests {
     use crate::apprentice::evidence::Frame;
     use crate::apprentice::lessons::Media;
     use crate::desktop::opencode_service::tests::serve;
+    use scrawl_capture::model::RgbaFrame;
+    use scrawl_capture::render::encode_png;
+    use serde_json::json;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::Ordering;
@@ -417,6 +454,7 @@ mod tests {
             text: text.to_owned(),
             frames: (0..frames)
                 .map(|i| Frame {
+                    id: format!("f{i:06}"),
                     t_ms: i as u64,
                     png: vec![i as u8],
                 })
@@ -432,13 +470,20 @@ mod tests {
                 no_click_names: false,
             },
             plan: None,
+            lines: Vec::new(),
+            frames: Vec::new(),
+            provenance: Default::default(),
         }
     }
 
     fn run(segments: Vec<Segment>, model: &Fake, deadline: Instant) -> Vec<Progress> {
+        run_evidence(evidence(segments), model, deadline)
+    }
+
+    fn run_evidence(evidence: Evidence, model: &Fake, deadline: Instant) -> Vec<Progress> {
         let (events, received) = mpsc::channel();
         drive(
-            evidence(segments),
+            evidence,
             model,
             4,
             "lesson-1",
@@ -528,6 +573,7 @@ mod tests {
                 if i < 3 {
                     part.frames = (0..4)
                         .map(|f| Frame {
+                            id: format!("f-{i}-{f}"),
                             t_ms: f,
                             png: vec![i as u8, f as u8],
                         })
@@ -632,7 +678,7 @@ mod tests {
     }
 
     /// One whole draft of `lesson` with the Ollama model `model` at `url`.
-    fn job_with(url: &str, model: &str, lesson: &Lesson) -> Vec<Progress> {
+    fn job_with(url: &str, model: &str, lesson: &Lesson, exclusions: Exclusions) -> Vec<Progress> {
         let (events, received) = mpsc::channel();
         job(
             lesson,
@@ -641,6 +687,7 @@ mod tests {
             },
             url,
             &AtomicBool::new(false),
+            &exclusions,
             soon(),
             &events,
         );
@@ -668,7 +715,7 @@ mod tests {
             show(serde_json::json!({ "capabilities": ["completion"] })),
             answer(),
         ]);
-        let progress = job_with(&url, "llama3:8b", &lesson);
+        let progress = job_with(&url, "llama3:8b", &lesson, Exclusions::default());
         assert!(
             matches!(progress.last(), Some(Progress::Done(_))),
             "{progress:?}"
@@ -686,7 +733,7 @@ mod tests {
             show(serde_json::json!({ "capabilities": ["completion", "vision"] })),
             answer(),
         ]);
-        let progress = job_with(&url, "gemma4:26b", &lesson);
+        let progress = job_with(&url, "gemma4:26b", &lesson, Exclusions::default());
         assert!(
             matches!(progress.last(), Some(Progress::Done(_))),
             "{progress:?}"
@@ -704,7 +751,7 @@ mod tests {
             "remote_host": "https://ollama.com:443",
             "remote_model": "glm-4.6",
         }))]);
-        let progress = job_with(&url, "glm:4.6", &lesson);
+        let progress = job_with(&url, "glm:4.6", &lesson, Exclusions::default());
         let Some(Progress::Failed(message)) = progress.last() else {
             panic!("{progress:?}");
         };
@@ -719,7 +766,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let progress = job_with(&url, "gpt-oss:120b-cloud", &lesson);
+        let progress = job_with(&url, "gpt-oss:120b-cloud", &lesson, Exclusions::default());
         let Some(Progress::Failed(message)) = progress.last() else {
             panic!("{progress:?}");
         };
@@ -744,6 +791,7 @@ mod tests {
             },
             "http://127.0.0.1:9",
             Arc::new(AtomicBool::new(false)),
+            Exclusions::default(),
         )
         .into_iter()
         .collect();
@@ -752,5 +800,101 @@ mod tests {
             panic!("{progress:?}");
         };
         assert_eq!(message, tr("Watch and learn is off"));
+    }
+
+    /// Distinct colours make each downscaled frame recognisable in model calls.
+    fn color_frames(lesson: &Lesson, colors: &[u8]) {
+        for (i, color) in colors.iter().enumerate() {
+            let rgba = vec![*color; 2000 * 40 * 4];
+            let png = encode_png(&RgbaFrame::new(0, 2000, 40, rgba)).unwrap();
+            std::fs::write(lesson.bundle.join(format!("frames/frame-{i:02}.png")), png).unwrap();
+        }
+    }
+
+    #[test]
+    fn exclusions_remove_lines_and_frames_before_any_call() {
+        let (_fixture, lesson) = evidence::tests::lesson(
+            "run-exclusions",
+            &[(1000, 1400, "zz-narration-marker")],
+            vec![json!({"kind": "click", "t": 2000, "x": 0.5, "y": 0.25,
+                        "label": "zz-button-marker", "role": "button"})],
+            &[(500, "Finder", "Desktop")],
+            &[1200, 1500],
+        );
+        color_frames(&lesson, &[10, 200]);
+        let overview = evidence::overview(&lesson).unwrap();
+        let narration = overview
+            .lines
+            .iter()
+            .find(|line| line.text.contains("zz-narration-marker"))
+            .unwrap()
+            .id
+            .clone();
+        let clicked = overview
+            .lines
+            .iter()
+            .find(|line| line.text.contains("zz-button-marker"))
+            .unwrap()
+            .id
+            .clone();
+        let mut exclusions = Exclusions::default();
+        exclusions.exclude_line(narration);
+        exclusions.exclude_line(clicked);
+        exclusions.exclude_frame(overview.frames[0].id.clone());
+        let all = evidence::build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
+        let excluded_png = all
+            .segments
+            .iter()
+            .flat_map(|s| &s.frames)
+            .find(|frame| frame.id == overview.frames[0].id)
+            .unwrap()
+            .png
+            .clone();
+        let filtered = evidence::build(&lesson, &Limits::for_vision(), &exclusions).unwrap();
+        assert_eq!(filtered.provenance.lines_excluded, 2);
+        assert_eq!(filtered.provenance.frames_excluded, 1);
+        let model = Fake::new(Vec::new());
+        let progress = run_evidence(filtered, &model, soon());
+        assert!(
+            matches!(progress.last(), Some(Progress::Done(_))),
+            "{progress:?}"
+        );
+        let calls = model.calls.borrow();
+        assert!(!calls.is_empty());
+        for (prompt, images) in calls.iter() {
+            assert!(!prompt.contains("zz-narration-marker"), "{prompt}");
+            assert!(!prompt.contains("zz-button-marker"), "{prompt}");
+            assert!(!images.iter().any(|png| png == &excluded_png));
+        }
+        assert!(
+            calls.iter().any(|(_, images)| !images.is_empty()),
+            "an included frame still reaches the model"
+        );
+    }
+
+    #[test]
+    fn excluding_every_line_fails_before_a_call() {
+        let (_fixture, lesson) = evidence::tests::lesson(
+            "run-all-excluded",
+            &[(1000, 1400, "zz-narration-marker")],
+            Vec::new(),
+            &[],
+            &[1200],
+        );
+        let overview = evidence::overview(&lesson).unwrap();
+        let mut exclusions = Exclusions::default();
+        for line in &overview.lines {
+            exclusions.exclude_line(&line.id);
+        }
+        let model = Fake::new(Vec::new());
+        let evidence = evidence::build(&lesson, &Limits::for_vision(), &exclusions).unwrap();
+        assert!(evidence.segments.is_empty(), "no frames go without lines");
+        let progress = run_evidence(evidence, &model, soon());
+        assert!(
+            matches!(progress.last(), Some(Progress::Failed(message))
+                if message == tr("This lesson has nothing to learn from")),
+            "{progress:?}"
+        );
+        assert!(model.calls.borrow().is_empty());
     }
 }

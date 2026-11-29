@@ -9,6 +9,8 @@
 
 mod approval;
 mod draft_view;
+mod evidence_review;
+mod export;
 mod fixtures;
 mod lesson_cards;
 mod model_picker;
@@ -29,11 +31,13 @@ use rune::{El, Icon, TextEdit, row, text};
 
 use super::Ui;
 use super::controls::{ButtonKind, DESCRIPTION, METRICS, Paint, button_enabled, page};
-use crate::apprentice::evidence::{self, Limits, Thin};
+use crate::app_settings::ModelChoice;
+use crate::apprentice::evidence::{self, Exclusions, Limits, Thin};
 use crate::apprentice::execution::Progress as RunProgress;
 use crate::apprentice::lessons::{self, Lesson, Media};
 use crate::apprentice::run::{self, Progress};
 use crate::apprentice::skill::Skill;
+use crate::apprentice::store::Provenance;
 use crate::apprentice::store::{Draft, Store};
 use crate::capture_host::{CaptureCommand, CaptureTarget};
 use crate::desktop::i18n::{tr, tr_fill};
@@ -68,6 +72,16 @@ pub(super) struct Recorded {
 pub(super) struct Notes {
     pub(super) thin: Thin,
     pub(super) text: String,
+    /// A fixture's exact evidence list, when no real bundle is on disk.
+    pub(super) overview: Option<evidence::Overview>,
+}
+
+/// A lesson's evidence open for review before any model call.
+#[derive(Clone, Debug)]
+pub(super) struct Review {
+    pub(super) lesson: String,
+    pub(super) overview: evidence::Overview,
+    pub(super) exclusions: Exclusions,
 }
 
 /// What a scene's skill card did instead of acting on the Mac.
@@ -108,6 +122,8 @@ pub(super) enum RunOutcome {
 pub(super) struct Drafting {
     pub(super) lesson: String,
     pub(super) stage: Stage,
+    /// What the person let the model read, kept when the draft lands.
+    pub(super) provenance: Option<Provenance>,
     /// `None` in scenes, which run nothing.
     rx: Option<Receiver<Progress>>,
     cancel: Arc<AtomicBool>,
@@ -172,6 +188,10 @@ pub(super) struct SkillsPane {
     /// The lesson whose last draft stopped, and why.
     pub(super) failed: Option<(String, Failure)>,
     pub(super) editor: Option<draft_view::Editor>,
+    /// The open evidence review, before Draft skill starts a model.
+    pub(super) review: Option<Review>,
+    /// Each lesson's evidence selection, kept when its review is closed.
+    pub(super) exclusions: HashMap<String, Exclusions>,
     pub(super) picker: model_picker::Picker,
     pub(super) noticing: noticing::Noticing,
     /// The skill whose plan and controls show.
@@ -336,9 +356,10 @@ impl SkillsPane {
         };
         let cancelled = drafting.cancel.load(Ordering::Acquire);
         let lesson = drafting.lesson.clone();
+        let provenance = drafting.provenance.clone();
         self.drafting = None;
         match ended {
-            Ok(skill) => self.drafted(lesson, skill),
+            Ok(skill) => self.drafted(lesson, skill, provenance),
             // A cancelled draft just returns to its lesson.
             Err(_) if cancelled => {}
             Err(failure) => self.failed = Some((lesson, failure)),
@@ -358,6 +379,9 @@ impl SkillsPane {
         let mut changed = false;
         let outcome = loop {
             match rx.try_recv() {
+                // `READY` is the thread's first sign of life. The card already
+                // reads Starting…, so it must never briefly read Step 0 of 0.
+                Ok(RunProgress::READY) => {}
                 Ok(RunProgress::Step { n, of }) => {
                     if running.stage != RunStage::Stopping {
                         running.stage = RunStage::Step { n, of };
@@ -382,7 +406,7 @@ impl SkillsPane {
     }
 
     /// Saves a finished draft with the lesson's text and opens it.
-    fn drafted(&mut self, lesson: String, skill: Skill) {
+    fn drafted(&mut self, lesson: String, skill: Skill, provenance: Option<Provenance>) {
         let text = match self.notes.get(&lesson) {
             Some(Some(notes)) => notes.text.clone(),
             _ => self
@@ -407,6 +431,7 @@ impl SkillsPane {
             lesson_id: lesson.clone(),
             skill,
             evidence_text: text,
+            provenance,
         };
         if let Some(store) = &self.store
             && let Err(error) = store.save_draft(&draft)
@@ -460,7 +485,7 @@ fn read(captures: PathBuf, known: HashSet<String>, generation: u64) -> Snapshot 
 
 /// The lesson's text and what it is thin on; frames are never decoded.
 fn notes_of(lesson: &Lesson) -> Option<Notes> {
-    let evidence = evidence::build(lesson, &Limits::for_text(0)).ok()?;
+    let evidence = evidence::build(lesson, &Limits::for_text(0), &Exclusions::default()).ok()?;
     let text = evidence
         .segments
         .iter()
@@ -470,6 +495,7 @@ fn notes_of(lesson: &Lesson) -> Option<Notes> {
     Some(Notes {
         thin: evidence.thin,
         text,
+        overview: None,
     })
 }
 
@@ -569,9 +595,20 @@ pub(super) fn draft(ui: &mut Ui, lesson: &str) {
         model_picker::open(ui);
         return;
     };
+    let exclusions = ui
+        .skills
+        .review
+        .as_ref()
+        .filter(|review| review.lesson == lesson.id)
+        .map(|review| review.exclusions.clone())
+        .or_else(|| ui.skills.exclusions.get(&lesson.id).cloned())
+        .unwrap_or_default();
+    let provenance = provenance(ui, &lesson, &choice, &exclusions);
+    let url = ui.settings.apprentice.ollama_url.clone();
     let pane = &mut ui.skills;
     pane.failed = None;
     pane.armed = None;
+    pane.review = None;
     let cancel = Arc::new(AtomicBool::new(false));
     let rx = match &mut pane.fixture {
         Some(recorded) => {
@@ -581,16 +618,153 @@ pub(super) fn draft(ui: &mut Ui, lesson: &str) {
         None => Some(run::draft(
             &lesson,
             &choice,
-            &ui.settings.apprentice.ollama_url,
+            &url,
             cancel.clone(),
+            exclusions,
         )),
     };
     pane.drafting = Some(Drafting {
         lesson: lesson.id,
         stage: Stage::Starting,
+        provenance,
         rx,
         cancel,
     });
+}
+
+/// Opens the exact lines and keyframes a draft would read. Nothing is sent
+/// until Draft skill is pressed in this view or on the lesson card.
+pub(super) fn review(ui: &mut Ui, id: &str) {
+    if !allowed(ui) {
+        return;
+    }
+    let Some(lesson) = ui
+        .skills
+        .lessons
+        .iter()
+        .find(|lesson| lesson.id == id)
+        .cloned()
+    else {
+        return;
+    };
+    let read = if ui.skills.fixture.is_some() {
+        ui.skills
+            .notes(&lesson.id)
+            .and_then(|notes| notes.overview.clone())
+            .ok_or_else(|| {
+                tr("This lesson's notes are gone, so there is nothing to learn from").to_owned()
+            })
+    } else {
+        evidence::overview(&lesson)
+    };
+    match read {
+        Ok(overview) => {
+            ui.skills.error = None;
+            let exclusions = ui
+                .skills
+                .exclusions
+                .get(&lesson.id)
+                .cloned()
+                .unwrap_or_default();
+            ui.skills.review = Some(Review {
+                lesson: lesson.id,
+                overview,
+                exclusions,
+            });
+        }
+        Err(message) => ui.skills.error = Some(message),
+    }
+}
+
+/// One review line is a switch: on means the model may read it.
+pub(super) fn toggle_line(ui: &mut Ui, id: &str) {
+    let Some(review) = ui.skills.review.as_mut() else {
+        return;
+    };
+    if review.exclusions.excludes_line(id) {
+        review.exclusions.include_line(id);
+    } else {
+        review.exclusions.exclude_line(id);
+    }
+    let lesson = review.lesson.clone();
+    ui.skills
+        .exclusions
+        .insert(lesson, review.exclusions.clone());
+}
+
+/// One review keyframe is a switch: on means its PNG may reach the model.
+pub(super) fn toggle_frame(ui: &mut Ui, id: &str) {
+    let Some(review) = ui.skills.review.as_mut() else {
+        return;
+    };
+    if review.exclusions.excludes_frame(id) {
+        review.exclusions.include_frame(id);
+    } else {
+        review.exclusions.exclude_frame(id);
+    }
+    let lesson = review.lesson.clone();
+    ui.skills
+        .exclusions
+        .insert(lesson, review.exclusions.clone());
+}
+
+/// Closing review keeps the exclusions on the lesson until it is drafted or
+/// discarded, so the card's Draft skill follows the same selection.
+pub(super) fn close_review(ui: &mut Ui) {
+    if let Some(review) = ui.skills.review.take() {
+        ui.skills
+            .exclusions
+            .insert(review.lesson, review.exclusions);
+    }
+}
+
+/// What the draft kept about what the person let the model read. Included
+/// text and frame labels are copied here; what was left out is a count only.
+fn provenance(
+    ui: &Ui,
+    lesson: &Lesson,
+    choice: &ModelChoice,
+    exclusions: &Exclusions,
+) -> Option<Provenance> {
+    let overview = if ui.skills.fixture.is_some() {
+        ui.skills
+            .notes
+            .get(&lesson.id)
+            .and_then(|notes| notes.as_ref())
+            .and_then(|notes| notes.overview.clone())
+    } else {
+        evidence::overview(lesson).ok()
+    }?;
+    let frame =
+        |info: &evidence::FrameInfo| format!("{} · {:.1}s", info.id, info.t_ms as f64 / 1_000.0);
+    Some(Provenance {
+        lesson_id: lesson.id.clone(),
+        lesson_created_ms: lesson.created_ms,
+        model: model_picker::chosen_label(Some(choice)),
+        included_lines: overview
+            .lines
+            .iter()
+            .filter(|line| !exclusions.excludes_line(&line.id))
+            .map(|line| line.text.clone())
+            .collect(),
+        excluded_lines: overview
+            .lines
+            .iter()
+            .filter(|line| exclusions.excludes_line(&line.id))
+            .count(),
+        included_frames: overview
+            .frames
+            .iter()
+            .filter(|frame_info| !exclusions.excludes_frame(&frame_info.id))
+            .map(&frame)
+            .collect(),
+        excluded_frames: overview
+            .frames
+            .iter()
+            .filter(|frame_info| exclusions.excludes_frame(&frame_info.id))
+            .count(),
+        drafted_ms: crate::history::now_ms(),
+    })
 }
 
 /// Cancel: the draft stops before its next call.
@@ -617,6 +791,7 @@ pub(super) fn discard_lesson(ui: &mut Ui, id: &str) {
         return;
     };
     let lesson = pane.lessons.remove(at);
+    pane.exclusions.remove(&lesson.id);
     if pane.failed.as_ref().is_some_and(|(failed, _)| failed == id) {
         pane.failed = None;
     }
@@ -641,7 +816,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
     let watch = button_enabled(
         p,
         "watch-this",
-        tr("Watch this"),
+        tr("Watch and learn lesson"),
         if primary == Primary::Watch {
             ButtonKind::Primary
         } else {
@@ -673,6 +848,9 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
         );
     }
     content = content.child(model_picker::section(ui, p));
+    if let Some(review) = evidence_review::section(ui, p) {
+        content = content.child(review);
+    }
     if let Some(noticing) = noticing::section(ui, p) {
         content = content.child(noticing);
     }
@@ -690,6 +868,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
     } else if pane.new_lessons().next().is_none()
         && pane.drafts.is_empty()
         && pane.editor.is_none()
+        && pane.review.is_none()
         && !noticing::lists_routines(ui)
     {
         content = content.child(

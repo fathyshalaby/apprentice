@@ -47,9 +47,10 @@ Turn it on                               // apprentice.gate
 // control::cli::tests::status_reports_watch_and_learn_and_reads_older_replies_without_it
 
 Record a lesson                          // apprentice.lesson
-├── Watch this (the Skills pane's header, note "Records your whole screen and
-│   your voice"; or the menu bar's Watch This… while the lab and Annotate are
-│   on and nothing records) -> lessons::start() ->
+├── Watch and learn lesson (the Skills pane's header button, note "Records
+│   your whole screen and your voice"; or the menu bar's Watch This… while
+│   the lab and Annotate are on and nothing records) ->
+│   lessons::start() ->
 │   CaptureCommand::Lesson(Display at the pointer)
 ├── capture_host begins it with Purpose::Lesson: the whole display, no picker,
 │   Annotate's microphone timeline and movie, and Accessibility names under
@@ -73,11 +74,11 @@ Record a lesson                          // apprentice.lesson
 // rune_ui::skills::tests::watch_this_sends_a_lesson_command
 
 Read a lesson                            // apprentice.evidence
-├── evidence::build(lesson, limits): time-ordered lines (said:, window: app —
-│   title, clicked role "label" in app, dragged named thing down and right let
-│   go over app — window, drew: circled "label", scrolled down, pressed ⌘T ×3),
-│   cut into segments at narration gaps and app changes, each under
-│   limits.max_segment_chars
+├── evidence::build(lesson, limits, exclusions): time-ordered lines (said:,
+│   window: app — title, clicked role "label" in app, dragged named thing down
+│   and right let go over app — window, drew: circled "label", scrolled down,
+│   pressed ⌘T ×3), cut into segments at narration gaps and app changes, each
+│   under limits.max_segment_chars
 ├── Word timings are best; narration without them reads transcript segments.
 │   Unnamed drags under 0.15 of the screen say nothing; quick repeats of one
 │   key or scroll fold into one line; Secure-field and missing labels are left
@@ -88,6 +89,38 @@ Read a lesson                            // apprentice.evidence
     one: "Little to learn from: no narration, no click names"; a named drag or
     drawing counts as a name
 // apprentice::evidence::tests::*
+
+Review evidence before a model           // apprentice.evidence-review
+├── Review evidence on a lesson card lists every source line with a stable ID
+│   (l000001…) and every keyframe with a stable ID and time (f000001 · 2.0s).
+│   The list is read from the bundle's metadata; opening it decodes no frame
+├── A line's or frame's switch leaves it out before segmentation, frame
+│   decoding, and every model call. The replay plan stays the lesson's own:
+│   leaving a line out never changes what Apprentice can replay
+├── The selection stays with its lesson while the pane is open, survives
+│   closing the review, and is cleared when the lesson is discarded; reopening
+│   the review restores what was left out
+├── Draft skill carries the selection into run::draft. The draft keeps
+│   provenance.json: lesson ID and date, chosen model, the text and frame
+│   labels the model read, and counts of what was left out. Excluded evidence
+│   itself is never copied into the draft or skill. Approving writes it beside
+│   the skill, edits keep it, and the view shows "Evidence reviewed" and
+│   "Model: …"
+├── Copy skill folder, Copy SKILL.md, and Copy provenance are separate clicks;
+│   the last copies the saved JSON as text, never a file path in a message
+└── Delete skill moves the skill folder to the Trash (never remove_dir_all)
+// apprentice::evidence::tests::ids_are_stable_across_builds_and_overviews,
+// frame_metadata_covers_every_keyframe_without_decoding,
+// exclusions_filter_lines_and_frames_before_text_is_built,
+// apprentice::run::tests::exclusions_remove_lines_and_frames_before_any_call,
+// excluding_every_line_fails_before_a_call,
+// apprentice::store::tests::provenance_round_trips_into_the_approved_skill,
+// saving_without_provenance_clears_an_older_record,
+// rune_ui::skills::tests::evidence_review_excludes_lines_and_frames_before_drafting,
+// closing_review_keeps_the_selection_on_the_lesson,
+// a_draft_shows_the_exact_reviewed_evidence_and_model,
+// an_approved_skill_keeps_its_provenance_when_reopened,
+// a_saved_skill_has_explicit_copy_buttons
 
 Choose a model                           // apprentice.model
 ├── Skills pane › Model, or hex settings set apprentice.model
@@ -122,6 +155,8 @@ Draft a skill                            // apprentice.draft
 ├── The card says what is read and by which model: "screenshots" only for an
 │   Ollama model the picker knows sees images (the shown pane lists Ollama's
 │   models once); "text only" for Apple Intelligence and text-only models
+├── Lines and frames switched off in Review evidence are absent before the
+│   first call; no model sees the saved replay plan or excluded evidence text
 ├── run::draft -> thread apprentice-draft -> job, which checks the model first
 │   ├── Ollama with a cloud tag, or /api/show naming a remote host or model ->
 │   │   Failed "This model runs in the cloud, so Apprentice won't use it";
@@ -154,8 +189,11 @@ Answer why?                              // apprentice.why
 ├── The draft marks at most 5 steps as decisions, each with a plain question
 ├── The draft view shows one at a time: Answer keeps the text verbatim as the
 │   step's why (saved into the draft), Skip passes it for now
-└── Answers go into SKILL.md's Decisions; answering never calls the model
+├── Answers go into SKILL.md's Decisions; answering never calls the model
+└── A skipped question keeps its question line but omits `Why:` altogether,
+    rather than writing "Why: not answered"
 // apprentice::draft::tests::more_than_five_questions_keep_the_first_five,
+// apprentice::skill::tests::markdown_omits_an_unanswered_why,
 // rune_ui::skills::tests::answering_a_why_question_keeps_the_answer
 
 Review and approve                       // apprentice.approve
@@ -196,12 +234,18 @@ Run a learned skill                      // apprentice.run-plan
 ├── Run skill is two clicks: the first shows the count and asks "Run these 3
 │   steps?", the second starts. Dry run checks the same bounds without acting,
 │   Not now leaves it alone, and Stop refuses the next step
+├── Dry run shows the recorded display size, the numbered plan, and "App
+│   readiness: not checked by preflight"; it never asks a running app whether
+│   it is ready. Validation refuses empty or overlarge plans, unusable frame
+│   sizes, and normalized coordinates outside 0…1 (including NaN), naming the
+│   step, before any thread or step starts
 ├── Execution is macOS only: clicks and keys use the capture engine's and
 │   keyboard's synthetic-input seams, scrolls and drags use CoreGraphics, and
 │   an app is opened with `open -a` only when it is already running. Elsewhere
 │   the card answers "Running learned skills is available on macOS only"
-├── Progress reads "Step n of {of}"; typed outcomes are Dry, Done, Failed, and
-│   Cancelled. A failed or empty plan is refused before any step runs
+├── The run thread's first message is Ready; the card keeps "Starting…" until
+│   the first numbered step, never showing "Step 0 of 0". A failed step reads
+│   "Step n failed: …"; typed outcomes are Dry, Done, Failed, and Cancelled
 └── Run events carry skill_run_started, skill_run_step, skill_run_finished,
     skill_run_failed, and skill_run_cancelled with a slug/id and count only:
     never step text, coordinates, app names, narration, or paths
@@ -209,6 +253,11 @@ Run a learned skill                      // apprentice.run-plan
 // a_run_needs_a_second_click, a_dry_run_checks_without_acting,
 // stopping_a_run_ends_it_before_the_next_step, a_failed_plan_never_runs,
 // and_progress_and_typed_outcomes_are_shown,
+// apprentice::execution::tests::geometry_and_display_size_are_refused,
+// preflight_reports_only_what_it_checked,
+// rune_ui::skills::runs::tests::a_dry_run_shows_what_was_checked,
+// a_refused_dry_run_names_the_step, a_failed_step_is_numbered_before_its_reason,
+// the_run_thread_waits_before_numbering_its_first_step,
 // apprentice::events::tests::emitting_writes_only_the_action_id_and_count,
 // desktop::events::tests::run_actions_name_only_their_kind
 
@@ -558,9 +607,15 @@ the fixed build, installed, same lesson, gemma4:12b with screenshots
   recorded in this pass, so Watch this and the capsule, a lesson's real
   transcript and click names, and the Skills pane opening on its own after a
   lesson were not run.
-- A skill approved with questions left unanswered lists each as "Why: not
-  answered" in `SKILL.md` (seen with the Apple Intelligence draft); whether
-  a person is better off without those lines is open.
+- The earlier Apple Intelligence draft wrote "Why: not answered" for skipped
+  questions. That was fixed in this pass: the question stays and only an
+  answered `Why:` line is written. The change was checked in
+  `apprentice::skill` tests, not in a new live draft.
+- Evidence review, saved provenance, explicit copy buttons, and dry-run detail
+  have had no live end-to-end run: deselection was checked by excluding lines
+  and keyframes in real bundles inside tests, and the panes were driven by
+  headless clicks, but no real lesson was drafted with an excluded line or
+  frame and no learned skill was run or trashed in the installed app.
 - Running a learned skill has had no live end-to-end run on a real Mac: the
   plan, confirmation, bounds, cancellation, and typed outcomes were checked
   in tests and fixture scenes only, never by replaying a recorded lesson.
