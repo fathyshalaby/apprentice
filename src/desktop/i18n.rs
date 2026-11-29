@@ -578,6 +578,8 @@ mod tests {
         include_str!("../rune_ui/skills/runs.rs"),
         include_str!("../rune_ui/skills/approval.rs"),
         include_str!("../rune_ui/skills/draft_view.rs"),
+        include_str!("../rune_ui/skills/evidence_review.rs"),
+        include_str!("../rune_ui/skills/export.rs"),
         include_str!("../rune_ui/skills/lesson_cards.rs"),
         include_str!("../rune_ui/skills/model_picker.rs"),
         include_str!("../rune_ui/skills/noticing.rs"),

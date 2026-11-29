@@ -13,7 +13,7 @@ use scrawl_capture::model::{InteractionEvent, ScrawlBundle};
 use serde::{Deserialize, Serialize};
 
 use super::events::{self, ApprenticeAction};
-use crate::desktop::i18n::{tr, tr_fill};
+use crate::desktop::i18n::{tr, tr_fill, tr_named};
 
 /// No learned skill may perform more than this many steps in one run.
 pub const MAX_STEPS: usize = 40;
@@ -239,6 +239,36 @@ pub enum Progress {
     Cancelled,
 }
 
+impl Progress {
+    /// The first event of every run: ready, before any numbered step. It
+    /// carries no text or geometry. Step zero is never sent for a real step.
+    pub const READY: Self = Self::Step { n: 0, of: 0 };
+}
+
+/// Why a plan was refused before any step ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    Empty,
+    TooMany,
+    FrameSize,
+    Coordinate { step: usize },
+}
+
+impl Refusal {
+    /// Concise copy for the person, translated like other Apprentice errors.
+    pub fn message(self) -> String {
+        match self {
+            Self::Empty => tr("This skill has no runnable steps").to_owned(),
+            Self::TooMany => tr("This skill has too many steps to run safely").to_owned(),
+            Self::FrameSize => tr("This skill's recorded display has no usable size").to_owned(),
+            Self::Coordinate { step } => tr_fill(
+                "Step {} has a coordinate outside the recorded display",
+                &step.to_string(),
+            ),
+        }
+    }
+}
+
 /// Performs one action. Tests inject a recording driver; the app uses
 /// [`RealDriver`], which can be refused where the seams don't exist.
 pub trait Driver: Send + Sync {
@@ -247,14 +277,72 @@ pub trait Driver: Send + Sync {
 
 /// Checks that a plan is safe to perform. A dry run uses this too: it shows
 /// the same refusal as a real run without performing a step.
-pub fn validate(plan: &RunPlan) -> Result<(), String> {
+pub fn validate(plan: &RunPlan) -> Result<(), Refusal> {
     if plan.steps.is_empty() {
-        return Err(tr("This skill has no runnable steps").to_owned());
+        return Err(Refusal::Empty);
     }
     if plan.steps.len() > MAX_STEPS {
-        return Err(tr("This skill has too many steps to run safely").to_owned());
+        return Err(Refusal::TooMany);
+    }
+    if !positive(plan.frame.width) || !positive(plan.frame.height) {
+        return Err(Refusal::FrameSize);
+    }
+    if let Some(step) = plan.steps.iter().position(outside_frame) {
+        return Err(Refusal::Coordinate { step: step + 1 });
     }
     Ok(())
+}
+
+/// A recorded frame must have a real, finite size; NaN and infinity never
+/// produce a usable point map.
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// Scroll deltas are distances, not points; only positions must be normalized.
+fn outside_frame(step: &PlanStep) -> bool {
+    let coordinates: &[f32] = match step {
+        PlanStep::Activate { .. } | PlanStep::Key { .. } => &[],
+        PlanStep::Click { x, y } => &[*x, *y],
+        PlanStep::Scroll { x, y, .. } => &[*x, *y],
+        PlanStep::Drag { x0, y0, x1, y1, .. } => &[*x0, *y0, *x1, *y1],
+    };
+    // `contains` is false for NaN, so a non-finite point is refused too.
+    coordinates.iter().any(|value| !(0.0..=1.0).contains(value))
+}
+
+/// What a dry run can tell the person without touching a running app: the
+/// recorded geometry, every planned step, and the refusal, if any. App
+/// readiness is named as unchecked; only the run's own driver can try an app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Preflight {
+    /// The recorded display's width × height, ready to show.
+    pub geometry: String,
+    /// Says plainly that no running app was inspected here.
+    pub app_readiness: String,
+    /// Numbered planned steps, in the order they would run.
+    pub steps: Vec<String>,
+    /// Why validation refused the plan, if it did.
+    pub refusal: Option<String>,
+}
+
+/// Reads a plan for the dry run. This never inspects the desktop, asks an
+/// app whether it is ready, or performs a step.
+pub fn preflight(plan: &RunPlan) -> Preflight {
+    Preflight {
+        geometry: tr_fill(
+            "Checked display: {}",
+            &format!("{} × {}", plan.frame.width, plan.frame.height),
+        ),
+        app_readiness: tr("App readiness: not checked by preflight").to_owned(),
+        steps: plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| format!("{}. {}", index + 1, step.label()))
+            .collect(),
+        refusal: validate(plan).err().map(Refusal::message),
+    }
 }
 
 /// Runs `plan` on a thread of its own, checking `cancel` before every step.
@@ -267,7 +355,7 @@ pub fn execute(
 ) -> Receiver<Progress> {
     let (send, received) = mpsc::channel();
     if let Err(error) = validate(&plan) {
-        let _ = send.send(Progress::Failed(error));
+        let _ = send.send(Progress::Failed(error.message()));
         return received;
     }
     let slug = slug.to_owned();
@@ -293,6 +381,7 @@ fn job(
 ) {
     let of = plan.steps.len();
     let count = u32::try_from(of).unwrap_or(u32::MAX);
+    let _ = send.send(Progress::READY);
     events::emit(ApprenticeAction::SkillRunStarted, slug, Some(count));
     for (index, step) in plan.steps.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
@@ -305,7 +394,11 @@ fn job(
         if let Err(error) = driver.perform(step, plan) {
             tracing::warn!(step = n, "a skill run stopped");
             events::emit(ApprenticeAction::SkillRunFailed, slug, Some(count));
-            let _ = send.send(Progress::Failed(error));
+            let reason = tr_named(
+                "Step {n} failed: {reason}",
+                &[("n", &n.to_string()), ("reason", &error)],
+            );
+            let _ = send.send(Progress::Failed(reason));
             return;
         }
         events::emit(
@@ -626,7 +719,8 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         let progress: Vec<_> = rx.iter().collect();
-        assert_eq!(progress.first(), Some(&Progress::Step { n: 1, of: 3 }));
+        assert_eq!(progress.first(), Some(&Progress::READY));
+        assert_eq!(progress.get(1), Some(&Progress::Step { n: 1, of: 3 }));
         assert_eq!(progress.last(), Some(&Progress::Done));
         assert_eq!(driver.steps.lock().unwrap().len(), 3);
     }
@@ -636,6 +730,7 @@ mod tests {
         let driver = Arc::new(Recorder::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = execute("s", plan(2), driver.clone(), cancel.clone());
+        assert_eq!(rx.recv().unwrap(), Progress::READY);
         assert!(matches!(rx.recv().unwrap(), Progress::Step { n: 1, .. }));
         cancel.store(true, Ordering::Release);
         assert_eq!(last(rx), Progress::Cancelled);
@@ -654,7 +749,7 @@ mod tests {
             driver.clone(),
             Arc::new(AtomicBool::new(false)),
         );
-        assert_eq!(last(rx), Progress::Failed("stopped".into()));
+        assert_eq!(last(rx), Progress::Failed("Step 2 failed: stopped".into()));
         assert_eq!(driver.steps.lock().unwrap().len(), 2);
     }
 
@@ -684,6 +779,60 @@ mod tests {
             Progress::Failed("This skill has too many steps to run safely".into())
         );
         assert!(driver.steps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn geometry_and_display_size_are_refused() {
+        let mut p = plan(2);
+        p.steps[1] = PlanStep::Click { x: 1.2, y: 0.5 };
+        assert_eq!(validate(&p), Err(Refusal::Coordinate { step: 2 }));
+
+        let mut p = plan(1);
+        p.steps[0] = PlanStep::Drag {
+            x0: 0.1,
+            y0: 0.1,
+            x1: f32::NAN,
+            y1: 0.4,
+        };
+        assert_eq!(validate(&p), Err(Refusal::Coordinate { step: 1 }));
+
+        let mut p = plan(1);
+        p.frame.width = 0.0;
+        assert_eq!(validate(&p), Err(Refusal::FrameSize));
+        p.frame.width = 100.0;
+        p.frame.height = -1.0;
+        assert_eq!(validate(&p), Err(Refusal::FrameSize));
+
+        let driver = Arc::new(Recorder::default());
+        assert_eq!(
+            execute("s", p, driver.clone(), Arc::new(AtomicBool::new(false)))
+                .recv()
+                .unwrap(),
+            Progress::Failed(Refusal::FrameSize.message())
+        );
+        assert!(driver.steps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preflight_reports_only_what_it_checked() {
+        let p = plan(2);
+        let check = preflight(&p);
+        assert_eq!(check.geometry, "Checked display: 1000 × 800");
+        assert_eq!(
+            check.app_readiness,
+            "App readiness: not checked by preflight"
+        );
+        assert_eq!(check.steps, ["1. Click", "2. Click"]);
+        assert_eq!(check.refusal, None);
+
+        let mut p = plan(2);
+        p.steps[1] = PlanStep::Scroll {
+            x: 0.5,
+            y: 0.5,
+            dx: 0.0,
+            dy: -1.0,
+        };
+        assert_eq!(preflight(&p).refusal, None, "scroll deltas are not points");
     }
 
     #[test]

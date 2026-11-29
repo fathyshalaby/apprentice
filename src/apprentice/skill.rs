@@ -115,17 +115,11 @@ pub fn markdown(skill: &Skill) -> String {
         out.push_str("\n## Decisions\n\n");
         for step in decisions {
             let question = step.question.as_deref().unwrap_or_default();
-            let why = step
-                .why
-                .as_deref()
-                .filter(|w| !w.trim().is_empty())
-                .unwrap_or("not answered");
-            out.push_str(&format!(
-                "**{}** — {}\nWhy: {}\n\n",
-                one_line(&step.title),
-                question,
-                why
-            ));
+            out.push_str(&format!("**{}** — {}\n", one_line(&step.title), question));
+            if let Some(why) = step.why.as_deref().filter(|w| !w.trim().is_empty()) {
+                out.push_str(&format!("Why: {why}\n"));
+            }
+            out.push('\n');
         }
         out.pop();
     }
@@ -162,7 +156,7 @@ fn front_matter_value(text: &str) -> String {
 }
 
 /// UTC `yyyy-mm-dd` of a Unix time in milliseconds.
-fn date(ms: u64) -> String {
+pub fn date(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64;
     // Civil-from-days (Howard Hinnant).
     let z = days + 719_468;
@@ -256,7 +250,6 @@ An invoice PDF arrives.\n\
 Why: Suppliers are filed alphabetically.\n\
 \n\
 **Rename** — Why add the date?\n\
-Why: not answered\n\
 \n\
 ## Verification\n\
 \n\
@@ -270,6 +263,13 @@ Learned from lesson lesson-1, recorded 2026-03-20. Autonomy: observe.\n";
 
     /// The description is always one double-quoted YAML string, whatever
     /// YAML would make of it bare.
+    #[test]
+    fn markdown_omits_an_unanswered_why() {
+        let markdown = markdown(&fixture());
+        assert!(markdown.contains("**Rename** — Why add the date?\n\n"));
+        assert!(!markdown.contains("Why: not answered"));
+    }
+
     #[test]
     fn the_description_is_always_quoted() {
         let front = |description: &str| {

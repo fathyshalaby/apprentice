@@ -284,6 +284,7 @@ mod tests {
     fn a_part_says_when_each_screenshot_was_taken() {
         use crate::apprentice::evidence::Frame;
         let frame = |t_ms| Frame {
+            id: String::new(),
             t_ms,
             png: Vec::new(),
         };

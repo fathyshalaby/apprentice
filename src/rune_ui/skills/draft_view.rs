@@ -15,7 +15,7 @@ use super::super::lists::{Tone, tone_tag};
 use super::approval::{answer, approve, discard, save_edit, skip};
 use super::small;
 use crate::apprentice::skill::{Skill, Step};
-use crate::apprentice::store::{Clash, Draft};
+use crate::apprentice::store::{Clash, Draft, Provenance};
 use crate::desktop::i18n::{tr, tr_fill, tr_named};
 
 /// Where the open skill comes from and goes back to.
@@ -26,9 +26,10 @@ pub(in crate::rune_ui) enum Source {
         id: String,
         lesson_id: String,
         evidence_text: String,
+        provenance: Option<Box<Provenance>>,
     },
     /// A saved skill, saved again with its version bumped.
-    Skill,
+    Skill { provenance: Option<Box<Provenance>> },
 }
 
 /// One step's two fields.
@@ -102,13 +103,19 @@ impl Editor {
                 id: draft.id.clone(),
                 lesson_id: draft.lesson_id.clone(),
                 evidence_text: draft.evidence_text.clone(),
+                provenance: draft.provenance.clone().map(Box::new),
             },
             &draft.skill,
         )
     }
 
-    pub(in crate::rune_ui) fn for_skill(skill: &Skill) -> Self {
-        Self::new(Source::Skill, skill)
+    pub(in crate::rune_ui) fn for_skill(skill: &Skill, provenance: Option<Provenance>) -> Self {
+        Self::new(
+            Source::Skill {
+                provenance: provenance.map(Box::new),
+            },
+            skill,
+        )
     }
 
     /// The skill as edited.
@@ -144,19 +151,21 @@ impl Editor {
 
     /// The draft as it would be saved now.
     pub(super) fn draft(&self) -> Option<Draft> {
-        let Source::Draft {
-            id,
-            lesson_id,
-            evidence_text,
-        } = &self.source
-        else {
-            return None;
+        let (id, lesson_id, evidence_text, provenance) = match &self.source {
+            Source::Draft {
+                id,
+                lesson_id,
+                evidence_text,
+                provenance,
+            } => (id, lesson_id, evidence_text, provenance.as_deref()),
+            _ => return None,
         };
         Some(Draft {
             id: id.clone(),
             lesson_id: lesson_id.clone(),
             skill: self.skill(),
             evidence_text: evidence_text.clone(),
+            provenance: provenance.cloned(),
         })
     }
 
@@ -240,11 +249,17 @@ fn open(ui: &mut Ui, opening: Opening, confirmed: bool) {
             .iter()
             .find(|d| &d.id == id)
             .map(Editor::for_draft),
-        Opening::Skill(slug) => pane
-            .skills
-            .iter()
-            .find(|s| &s.slug == slug)
-            .map(Editor::for_skill),
+        Opening::Skill(slug) => {
+            let provenance = pane
+                .store
+                .as_ref()
+                .and_then(|store| store.provenance(slug))
+                .map(Box::new);
+            pane.skills
+                .iter()
+                .find(|s| &s.slug == slug)
+                .map(|skill| Editor::for_skill(skill, provenance.map(|p| *p)))
+        }
     };
     if editor.is_some() {
         pane.editor = editor;
@@ -257,6 +272,116 @@ pub(super) fn open_draft(ui: &mut Ui, id: &str) {
 
 pub(super) fn open_skill(ui: &mut Ui, slug: &str) {
     open(ui, Opening::Skill(slug.to_owned()), false);
+}
+
+/// What the model was allowed to read, before Approve. A saved skill that
+/// came from a lesson keeps the same record, so the provenance stays visible
+/// after editing.
+fn provenance_rows(p: Paint, editor: &Editor) -> Option<El> {
+    let record = match &editor.source {
+        Source::Draft {
+            provenance: Some(record),
+            ..
+        }
+        | Source::Skill {
+            provenance: Some(record),
+        } => record.as_ref(),
+        _ => return None,
+    };
+    Some(
+        col()
+            .key("provenance")
+            .px(METRICS.row_px)
+            .py(12.0)
+            .gap(6.0)
+            .child(
+                text(tr("Evidence reviewed"))
+                    .key("label")
+                    .font(p.k.ty.ui_medium)
+                    .color(p.text()),
+            )
+            .child(
+                text(tr_named(
+                    "Lesson {lesson} · recorded {date}",
+                    &[
+                        ("lesson", &record.lesson_id),
+                        ("date", &crate::apprentice::skill::date(record.lesson_created_ms)),
+                    ],
+                ))
+                .key("lesson")
+                .font(DESCRIPTION)
+                .color(p.muted())
+                .wrap(),
+            )
+            .child(
+                text(tr_fill("Model: {}", &record.model))
+                    .key("model")
+                    .font(DESCRIPTION)
+                    .color(p.muted())
+                    .wrap(),
+            )
+            .child(
+                text(tr_named(
+                    "The model read {lines} lines and {frames} screenshots; you left out {excluded_lines} lines and {excluded_frames} screenshots",
+                    &[
+                        ("lines", &record.included_lines.len().to_string()),
+                        ("frames", &record.included_frames.len().to_string()),
+                        ("excluded_lines", &record.excluded_lines.to_string()),
+                        ("excluded_frames", &record.excluded_frames.to_string()),
+                    ],
+                ))
+                .key("counts")
+                .font(DESCRIPTION)
+                .color(p.muted())
+                .wrap(),
+            )
+            .child(provenance_list(
+                p,
+                "read-evidence",
+                tr("What the model read"),
+                &record.included_lines,
+                &record.included_frames,
+            )),
+    )
+}
+
+/// The exact lines and keyframe labels kept with a draft, read-only. The
+/// strings were copied when the draft was made, so this never reads the
+/// lesson's recording again.
+fn provenance_list(p: Paint, key: &str, label: &str, lines: &[String], frames: &[String]) -> El {
+    let mut rows: Vec<El> = vec![
+        text(label)
+            .key("label")
+            .font(p.k.ty.ui_medium)
+            .color(p.text()),
+    ];
+    for (index, line) in lines.iter().enumerate() {
+        rows.push(
+            text(line.clone())
+                .key(format!("line-{index}"))
+                .font(DESCRIPTION)
+                .color(p.muted())
+                .wrap(),
+        );
+    }
+    for (index, frame) in frames.iter().enumerate() {
+        rows.push(
+            text(frame.clone())
+                .key(format!("frame-{index}"))
+                .font(DESCRIPTION)
+                .color(p.muted())
+                .wrap(),
+        );
+    }
+    col()
+        .key(key)
+        .max_h(160.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(col().key("inset").gap(4.0).children(rows))
 }
 
 /// The question Review or Edit asked over unsaved typing, at the top of
@@ -343,6 +468,7 @@ pub(super) fn section(ui: &Ui, p: Paint) -> Option<El> {
     let editor = ui.skills.editor.as_ref()?;
     let drafting = matches!(editor.source, Source::Draft { .. });
     let mut rows: Vec<El> = switching_rows(p, editor).into_iter().collect();
+    rows.extend(provenance_rows(p, editor));
     rows.extend(why_rows(p, editor));
     rows.extend([
         labelled(
@@ -433,10 +559,14 @@ pub(super) fn section(ui: &Ui, p: Paint) -> Option<El> {
             },
         )
     };
+    let version = editor.base.version.to_string();
     let title = if drafting {
         tr_fill("Draft · {}", &editor.base.name)
     } else {
-        tr_fill("Editing · {}", &editor.base.name)
+        tr_named(
+            "Editing · {name} · version {version}",
+            &[("name", &editor.base.name), ("version", &version)],
+        )
     };
     Some(section_with(p, "draft", &title, counter, rows))
 }
@@ -576,6 +706,9 @@ fn actions(p: Paint, editor: &Editor, drafting: bool) -> El {
         .gap(8.0)
         .center_y();
     if !drafting {
+        let slug = editor.base.slug.clone();
+        let folder = slug.clone();
+        let markdown = slug.clone();
         return buttons
             .child(button(
                 p,
@@ -583,6 +716,33 @@ fn actions(p: Paint, editor: &Editor, drafting: bool) -> El {
                 tr("Save changes"),
                 ButtonKind::Primary,
                 |ui: &mut Ui, _| save_edit(ui),
+            ))
+            .child(small(
+                p,
+                "copy-skill-folder",
+                tr("Copy skill folder"),
+                true,
+                move |ui: &mut Ui, tx: &mut rune::Tx| {
+                    super::export::copy(ui, tx, &folder, super::export::Copy::Folder)
+                },
+            ))
+            .child(small(
+                p,
+                "copy-skill-markdown",
+                tr("Copy SKILL.md"),
+                true,
+                move |ui: &mut Ui, tx: &mut rune::Tx| {
+                    super::export::copy(ui, tx, &markdown, super::export::Copy::Markdown)
+                },
+            ))
+            .child(small(
+                p,
+                "copy-skill-provenance",
+                tr("Copy provenance JSON"),
+                true,
+                move |ui: &mut Ui, tx: &mut rune::Tx| {
+                    super::export::copy(ui, tx, &slug, super::export::Copy::Provenance)
+                },
             ))
             .child(button(
                 p,

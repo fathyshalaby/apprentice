@@ -140,6 +140,22 @@ pub(super) const SCENES: &[Scene] = &[
         skills_scene(ui, skills::Fixture::Lesson)
     }),
     #[cfg(all(target_os = "macos", hex_capture))]
+    ("mac-skills-evidence", |ui| {
+        skills_scene(ui, skills::Fixture::Lesson);
+        let overview = ui
+            .skills
+            .notes
+            .get("lesson-1")
+            .and_then(|notes| notes.as_ref())
+            .and_then(|notes| notes.overview.clone())
+            .expect("the lesson fixture has an exact evidence list");
+        ui.skills.review = Some(skills::Review {
+            lesson: "lesson-1".into(),
+            overview,
+            exclusions: crate::apprentice::evidence::Exclusions::default(),
+        });
+    }),
+    #[cfg(all(target_os = "macos", hex_capture))]
     ("mac-skills-draft", |ui| {
         skills_scene(ui, skills::Fixture::Draft)
     }),

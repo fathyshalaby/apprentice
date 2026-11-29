@@ -2,6 +2,7 @@
 //! in segments, plus downscaled key-frame PNGs. Video and audio never leave
 //! the bundle; frames are for vision models only.
 
+use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::path::{Component, Path};
 
@@ -30,6 +31,84 @@ pub struct Evidence {
     pub thin: Thin,
     /// Bounded actions for in-app replay, derived from structured events.
     pub plan: Option<RunPlan>,
+    /// Every source line, including excluded ones, with stable IDs.
+    pub lines: Vec<Line>,
+    /// Every keyframe, including excluded ones, with stable IDs.
+    pub frames: Vec<FrameInfo>,
+    pub provenance: Provenance,
+}
+
+/// A source line as the UI lists it. `id` is `l000001…` in the lesson's final
+/// time/order sort: stable across reads of that lesson, and never truncated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Line {
+    pub id: String,
+    pub t_ms: u64,
+    pub text: String,
+}
+
+/// A keyframe as the UI lists it. `id` is `f000001…` in keyframe time/index
+/// order, independent of which frames a model can take.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameInfo {
+    pub id: String,
+    pub t_ms: u64,
+    pub file: String,
+}
+
+/// Line and frame IDs the person has left out of the model's evidence.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Exclusions {
+    pub lines: BTreeSet<String>,
+    pub frames: BTreeSet<String>,
+}
+
+impl Exclusions {
+    pub fn exclude_line(&mut self, id: impl Into<String>) {
+        self.lines.insert(id.into());
+    }
+
+    pub fn include_line(&mut self, id: &str) -> bool {
+        self.lines.remove(id)
+    }
+
+    pub fn excludes_line(&self, id: &str) -> bool {
+        self.lines.contains(id)
+    }
+
+    pub fn exclude_frame(&mut self, id: impl Into<String>) {
+        self.frames.insert(id.into());
+    }
+
+    pub fn include_frame(&mut self, id: &str) -> bool {
+        self.frames.remove(id)
+    }
+
+    pub fn excludes_frame(&self, id: &str) -> bool {
+        self.frames.contains(id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.frames.is_empty()
+    }
+}
+
+/// How much of the lesson the exclusions let through, counted in source lines
+/// and keyframes rather than the frames a model's budget could decode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Provenance {
+    pub lines_included: usize,
+    pub lines_excluded: usize,
+    pub frames_included: usize,
+    pub frames_excluded: usize,
+}
+
+/// The lesson's metadata without decoding or sending any frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Overview {
+    pub lines: Vec<Line>,
+    pub frames: Vec<FrameInfo>,
+    pub thin: Thin,
 }
 
 /// A stretch of the lesson: its lines and the key frames inside it.
@@ -44,6 +123,8 @@ pub struct Segment {
 /// A downscaled key frame as PNG bytes.
 #[derive(Debug)]
 pub struct Frame {
+    /// The same stable ID as its `FrameInfo`, for provenance and replay.
+    pub id: String,
     /// When it was taken, so the draft's prompt can place it in the lesson.
     pub t_ms: u64,
     pub png: Vec<u8>,
@@ -95,6 +176,7 @@ impl Limits {
 }
 
 struct Item {
+    id: String,
     t: u64,
     line: String,
     /// The app changed here, a place a segment may break.
@@ -104,19 +186,106 @@ struct Item {
 }
 
 /// The lesson's evidence. Fails only when its bundle can't be loaded.
-pub fn build(lesson: &Lesson, limits: &Limits) -> Result<Evidence, String> {
+pub fn build(
+    lesson: &Lesson,
+    limits: &Limits,
+    exclusions: &Exclusions,
+) -> Result<Evidence, String> {
     let bundle = load_capture(&lesson.bundle).ok_or_else(|| {
         "This lesson's notes are gone, so there is nothing to learn from".to_string()
     })?;
-    let (items, thin) = items(&bundle);
-    let mut segments = segments(&items, limits.max_segment_chars, bundle.duration_ms);
-    pick_frames(&mut segments, &bundle, &lesson.bundle, limits);
+    let (all, thin) = items(&bundle);
+    let lines: Vec<Line> = all
+        .iter()
+        .map(|item| Line {
+            id: item.id.clone(),
+            t_ms: item.t,
+            text: item.line.clone(),
+        })
+        .collect();
+    let sources = frame_sources(&bundle);
+    let frames: Vec<FrameInfo> = sources.iter().map(|source| source.info.clone()).collect();
+    let lines_included = lines
+        .iter()
+        .filter(|line| !exclusions.excludes_line(&line.id))
+        .count();
+    let frames_included = frames
+        .iter()
+        .filter(|frame| !exclusions.excludes_frame(&frame.id))
+        .count();
+    let provenance = Provenance {
+        lines_included,
+        lines_excluded: lines.len() - lines_included,
+        frames_included,
+        frames_excluded: frames.len() - frames_included,
+    };
+    let included: Vec<Item> = all
+        .into_iter()
+        .filter(|item| !exclusions.excludes_line(&item.id))
+        .collect();
+    let mut segments = segments(&included, limits.max_segment_chars, bundle.duration_ms);
+    segments.retain(|segment| !segment.text.is_empty());
+    if !segments.is_empty() {
+        pick_frames(&mut segments, &sources, &lesson.bundle, limits, exclusions);
+    }
+    // The replay plan is shown from the original lesson before replay and
+    // before any exclusion: filtering evidence must never change what Hex can replay.
     let plan = execution::plan_from_bundle(&bundle);
     Ok(Evidence {
         segments,
         thin,
         plan,
+        lines,
+        frames,
+        provenance,
     })
+}
+
+/// Metadata for the picker, read from the same source lines and keyframes as
+/// `build`; PNGs are never opened here.
+pub fn overview(lesson: &Lesson) -> Result<Overview, String> {
+    let bundle = load_capture(&lesson.bundle).ok_or_else(|| {
+        "This lesson's notes are gone, so there is nothing to learn from".to_string()
+    })?;
+    let (items, thin) = items(&bundle);
+    Ok(Overview {
+        lines: items
+            .into_iter()
+            .map(|item| Line {
+                id: item.id,
+                t_ms: item.t,
+                text: item.line,
+            })
+            .collect(),
+        frames: frame_sources(&bundle)
+            .into_iter()
+            .map(|source| source.info)
+            .collect(),
+        thin,
+    })
+}
+
+struct FrameSource<'a> {
+    info: FrameInfo,
+    keyframe: &'a scrawl_capture::model::Keyframe,
+}
+
+/// Keyframes in time/index order, so their IDs stay the same on every read.
+fn frame_sources(bundle: &ScrawlBundle) -> Vec<FrameSource<'_>> {
+    let mut keyframes: Vec<_> = bundle.keyframes.iter().collect();
+    keyframes.sort_by_key(|keyframe| (keyframe.t, keyframe.index));
+    keyframes
+        .into_iter()
+        .enumerate()
+        .map(|(i, keyframe)| FrameSource {
+            info: FrameInfo {
+                id: format!("f{:06}", i + 1),
+                t_ms: keyframe.t,
+                file: keyframe.file.clone(),
+            },
+            keyframe,
+        })
+        .collect()
 }
 
 fn stamp(t_ms: u64) -> String {
@@ -372,6 +541,7 @@ fn items(bundle: &ScrawlBundle) -> (Vec<Item>, Thin) {
             *t,
             0,
             Item {
+                id: String::new(),
                 t: *t,
                 line,
                 app_change,
@@ -423,6 +593,7 @@ fn items(bundle: &ScrawlBundle) -> (Vec<Item>, Thin) {
             t,
             1,
             Item {
+                id: String::new(),
                 t,
                 line: format!("{} said: {}", stamp(t), words.join(" ")),
                 app_change: false,
@@ -438,6 +609,7 @@ fn items(bundle: &ScrawlBundle) -> (Vec<Item>, Thin) {
             t,
             2,
             Item {
+                id: String::new(),
                 t,
                 line,
                 app_change: false,
@@ -453,6 +625,7 @@ fn items(bundle: &ScrawlBundle) -> (Vec<Item>, Thin) {
             t,
             3,
             Item {
+                id: String::new(),
                 t,
                 line: format!("{} drew: {}", stamp(t), mark_text(mark)),
                 app_change: false,
@@ -466,7 +639,11 @@ fn items(bundle: &ScrawlBundle) -> (Vec<Item>, Thin) {
         no_narration,
         no_click_names: !named,
     };
-    (all.into_iter().map(|(_, _, item)| item).collect(), thin)
+    let mut lines: Vec<Item> = all.into_iter().map(|(_, _, item)| item).collect();
+    for (i, item) in lines.iter_mut().enumerate() {
+        item.id = format!("l{:06}", i + 1);
+    }
+    (lines, thin)
 }
 
 fn truncate(line: &str, max: usize) -> String {
@@ -539,29 +716,27 @@ fn spaced(n: usize, k: usize) -> Vec<usize> {
         .collect()
 }
 
-fn pick_frames(segments: &mut Vec<Segment>, bundle: &ScrawlBundle, dir: &Path, limits: &Limits) {
-    if limits.frames_per_segment == 0 || limits.max_frames == 0 || bundle.keyframes.is_empty() {
+fn pick_frames(
+    segments: &mut [Segment],
+    sources: &[FrameSource<'_>],
+    dir: &Path,
+    limits: &Limits,
+    exclusions: &Exclusions,
+) {
+    if limits.frames_per_segment == 0 || limits.max_frames == 0 || sources.is_empty() {
         return;
     }
-    if segments.is_empty() {
-        // Nothing to read, but the pictures may still say something.
-        segments.push(Segment {
-            start_ms: 0,
-            end_ms: bundle.duration_ms,
-            text: String::new(),
-            frames: Vec::new(),
-        });
-    }
-    let mut keyframes: Vec<_> = bundle.keyframes.iter().collect();
-    keyframes.sort_by_key(|k| k.t);
     // Each keyframe belongs to the last segment that started at or before it;
     // the first segment also takes any before it.
-    let mut groups: Vec<Vec<&scrawl_capture::model::Keyframe>> = vec![Vec::new(); segments.len()];
-    for keyframe in keyframes {
+    let mut groups: Vec<Vec<&FrameSource<'_>>> = vec![Vec::new(); segments.len()];
+    for source in sources {
+        if exclusions.excludes_frame(&source.info.id) {
+            continue;
+        }
         let index = segments
-            .partition_point(|s| s.start_ms <= keyframe.t)
+            .partition_point(|s| s.start_ms <= source.keyframe.t)
             .saturating_sub(1);
-        groups[index].push(keyframe);
+        groups[index].push(source);
     }
     let mut counts: Vec<usize> = groups
         .iter()
@@ -597,10 +772,11 @@ fn pick_frames(segments: &mut Vec<Segment>, bundle: &ScrawlBundle, dir: &Path, l
     }
     for ((segment, group), count) in segments.iter_mut().zip(&groups).zip(counts) {
         for i in spaced(group.len(), count) {
-            let keyframe = group[i];
-            if let Some(png) = load_frame(dir, &keyframe.file, limits.frame_width) {
+            let source = group[i];
+            if let Some(png) = load_frame(dir, &source.keyframe.file, limits.frame_width) {
                 segment.frames.push(Frame {
-                    t_ms: keyframe.t,
+                    id: source.info.id.clone(),
+                    t_ms: source.keyframe.t,
                     png,
                 });
             }
@@ -727,7 +903,7 @@ pub(super) mod tests {
             &[(2000, "Safari", "Inbox")],
             &[],
         );
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments.len(), 1);
         assert_eq!(
             evidence.segments[0].text,
@@ -749,7 +925,7 @@ pub(super) mod tests {
             max_frames: 0,
             frame_width: 0,
         };
-        let evidence = build(&lesson, &limits).unwrap();
+        let evidence = build(&lesson, &limits, &Exclusions::default()).unwrap();
         assert!(evidence.segments.len() > 3);
         for segment in &evidence.segments {
             assert!(segment.text.chars().count() <= 60, "{}", segment.text);
@@ -772,7 +948,7 @@ pub(super) mod tests {
             max_frames: 0,
             frame_width: 0,
         };
-        let evidence = build(&lesson, &limits).unwrap();
+        let evidence = build(&lesson, &limits, &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments.len(), 1);
         assert!(evidence.segments[0].text.starts_with("[00:00] said: aaa"));
         assert!(evidence.segments[0].text.chars().count() <= 80);
@@ -798,7 +974,7 @@ pub(super) mod tests {
             max_frames: 12,
             frame_width: 1024,
         };
-        let evidence = build(&lesson, &limits).unwrap();
+        let evidence = build(&lesson, &limits, &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments.len(), 4);
         let frames: Vec<&Frame> = evidence.segments.iter().flat_map(|s| &s.frames).collect();
         assert_eq!(frames.len(), 12);
@@ -814,7 +990,7 @@ pub(super) mod tests {
     #[test]
     fn text_limits_carry_no_frames() {
         let (_fixture, lesson) = lesson("text", &[(0, 100, "hi")], vec![], &[], &[0, 1000, 2000]);
-        let evidence = build(&lesson, &Limits::for_text(0)).unwrap();
+        let evidence = build(&lesson, &Limits::for_text(0), &Exclusions::default()).unwrap();
         assert!(evidence.segments.iter().all(|s| s.frames.is_empty()));
         assert_eq!(Limits::for_text(0).max_segment_chars, 6_000);
         assert_eq!(Limits::for_text(8_000).max_segment_chars, 12_000);
@@ -829,7 +1005,7 @@ pub(super) mod tests {
             &[],
             &[],
         );
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert!(evidence.thin.no_narration);
         assert!(evidence.thin.no_click_names);
     }
@@ -843,7 +1019,7 @@ pub(super) mod tests {
             &[],
             &[],
         );
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments[0].text, "[00:01] clicked at 0.50,0.25");
         assert!(!evidence.segments[0].text.contains('"'));
     }
@@ -866,7 +1042,7 @@ pub(super) mod tests {
     }
 
     fn text(lesson: &Lesson) -> String {
-        let evidence = build(lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         evidence
             .segments
             .iter()
@@ -976,7 +1152,7 @@ pub(super) mod tests {
             manifest["transcript"]["segments"] =
                 json!([{"t0": 1000, "t1": 2000, "text": "open  settings"}]);
         });
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments[0].text, "[00:01] said: open settings");
         assert!(!evidence.thin.no_narration);
     }
@@ -990,7 +1166,7 @@ pub(super) mod tests {
             &[],
             &[],
         );
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert!(!evidence.thin.no_click_names);
     }
 
@@ -998,9 +1174,104 @@ pub(super) mod tests {
     fn a_missing_frame_is_skipped_and_an_expired_lesson_errors() {
         let (_fixture, lesson) = lesson("missing", &[(0, 100, "hi")], vec![], &[], &[0, 1000]);
         std::fs::remove_file(lesson.bundle.join("frames/frame-00.png")).unwrap();
-        let evidence = build(&lesson, &Limits::for_vision()).unwrap();
+        let evidence = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
         assert_eq!(evidence.segments[0].frames.len(), 1);
         std::fs::remove_file(lesson.bundle.join("scrawl.json")).unwrap();
-        assert!(build(&lesson, &Limits::for_vision()).is_err());
+        assert!(build(&lesson, &Limits::for_vision(), &Exclusions::default()).is_err());
+    }
+
+    #[test]
+    fn ids_are_stable_across_builds_and_overviews() {
+        let (_fixture, lesson) = lesson(
+            "ids",
+            &[(1000, 1200, "open"), (1300, 1600, "settings")],
+            vec![click(3000, Some("Save"), Some("button"))],
+            &[(2000, "Safari", "Inbox")],
+            &[0, 1000],
+        );
+        let meta = overview(&lesson).unwrap();
+        assert_eq!(meta, overview(&lesson).unwrap());
+        assert_eq!(
+            meta.lines
+                .iter()
+                .map(|line| line.id.as_str())
+                .collect::<Vec<_>>(),
+            ["l000001", "l000002", "l000003"]
+        );
+        assert_eq!(meta.lines[0].text, "[00:01] said: open settings");
+        assert_eq!(
+            meta.frames
+                .iter()
+                .map(|frame| frame.id.as_str())
+                .collect::<Vec<_>>(),
+            ["f000001", "f000002"]
+        );
+        let first = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
+        let second = build(&lesson, &Limits::for_vision(), &Exclusions::default()).unwrap();
+        assert_eq!(first.lines, second.lines);
+        assert_eq!(first.lines, meta.lines);
+        assert_eq!(first.frames, second.frames);
+        assert_eq!(first.frames, meta.frames);
+        let frames: Vec<&Frame> = first.segments.iter().flat_map(|s| &s.frames).collect();
+        assert_eq!(
+            frames.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["f000001", "f000002"]
+        );
+    }
+
+    #[test]
+    fn frame_metadata_covers_every_keyframe_without_decoding() {
+        let (_fixture, lesson) = lesson("meta", &[(0, 100, "hi")], vec![], &[], &[0, 1000, 2000]);
+        let evidence = build(&lesson, &Limits::for_text(0), &Exclusions::default()).unwrap();
+        assert_eq!(evidence.frames.len(), 3);
+        assert!(evidence.segments.iter().all(|s| s.frames.is_empty()));
+        assert_eq!(evidence.frames, overview(&lesson).unwrap().frames);
+        std::fs::remove_dir_all(lesson.bundle.join("frames")).unwrap();
+        assert!(overview(&lesson).is_ok());
+    }
+
+    #[test]
+    fn exclusions_filter_lines_and_frames_before_text_is_built() {
+        let (_fixture, lesson) = lesson(
+            "filter",
+            &[(1000, 1400, "zz-narration-marker")],
+            vec![click(2000, Some("zz-button-marker"), Some("button"))],
+            &[(3000, "Finder", "Desktop")],
+            &[1200, 1500],
+        );
+        let overview = overview(&lesson).unwrap();
+        let narration = overview.lines[0].id.clone();
+        let clicked = overview.lines[1].id.clone();
+        let mut exclusions = Exclusions::default();
+        exclusions.exclude_line(&narration);
+        exclusions.exclude_line(&clicked);
+        exclusions.exclude_frame(&overview.frames[0].id);
+        assert!(!exclusions.is_empty());
+        assert!(exclusions.excludes_line(&narration));
+        assert!(exclusions.include_line(&narration));
+        assert!(!exclusions.excludes_line(&narration));
+        exclusions.exclude_line(&narration);
+        assert!(exclusions.include_frame(&overview.frames[0].id));
+        assert!(!exclusions.excludes_frame(&overview.frames[0].id));
+        exclusions.exclude_frame(&overview.frames[0].id);
+        let evidence = build(&lesson, &Limits::for_vision(), &exclusions).unwrap();
+        assert_eq!(evidence.provenance.lines_included, 1);
+        assert_eq!(evidence.provenance.lines_excluded, 2);
+        assert_eq!(evidence.provenance.frames_included, 1);
+        assert_eq!(evidence.provenance.frames_excluded, 1);
+        assert_eq!(evidence.segments.len(), 1);
+        assert_eq!(
+            evidence.segments[0].text,
+            "[00:03] window: Finder — Desktop"
+        );
+        assert!(!evidence.segments[0].text.contains("zz-narration-marker"));
+        assert!(!evidence.segments[0].text.contains("zz-button-marker"));
+        let frames: Vec<&Frame> = evidence.segments.iter().flat_map(|s| &s.frames).collect();
+        assert_eq!(
+            frames.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["f000002"]
+        );
+        assert_eq!(evidence.lines, overview.lines);
+        assert_eq!(evidence.frames, overview.frames);
     }
 }

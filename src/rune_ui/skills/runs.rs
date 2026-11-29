@@ -13,7 +13,7 @@ use super::super::controls::{
     ButtonKind, DESCRIPTION, METRICS, Paint, button, button_enabled, card, note, setting_row,
 };
 use super::{Armed, RunCommand, RunOutcome, RunStage, Running, small};
-use crate::apprentice::execution::{self, RealDriver};
+use crate::apprentice::execution::{self, RealDriver, RunPlan};
 use crate::apprentice::skill::Skill;
 use crate::desktop::i18n::{tr, tr_fill, tr_named};
 
@@ -80,9 +80,9 @@ fn confirm(ui: &mut Ui, slug: &str, dry: bool) {
     pane.outcomes.remove(slug);
     let of = plan.steps.len();
     if dry {
-        if let Err(message) = execution::validate(&plan) {
+        if let Err(refusal) = execution::validate(&plan) {
             pane.outcomes
-                .insert(slug.to_owned(), RunOutcome::Failed(message));
+                .insert(slug.to_owned(), RunOutcome::Failed(refusal.message()));
             pane.changed();
             return;
         }
@@ -94,9 +94,9 @@ fn confirm(ui: &mut Ui, slug: &str, dry: bool) {
         pane.changed();
         return;
     }
-    if let Err(message) = execution::validate(&plan) {
+    if let Err(refusal) = execution::validate(&plan) {
         pane.outcomes
-            .insert(slug.to_owned(), RunOutcome::Failed(message));
+            .insert(slug.to_owned(), RunOutcome::Failed(refusal.message()));
         pane.changed();
         return;
     }
@@ -226,6 +226,7 @@ fn skill_card(ui: &Ui, p: Paint, skill: &Skill) -> El {
             );
         }
         rows.push(run_controls(ui, p, skill));
+        rows.extend(outcome_rows(ui, p, &slug, plan));
     } else {
         rows.push(note(
             "no-plan-note",
@@ -235,6 +236,63 @@ fn skill_card(ui: &Ui, p: Paint, skill: &Skill) -> El {
     }
     rows.push(skill_actions(ui, p, &slug));
     card(p, &format!("skill-{slug}"), rows)
+}
+
+/// What a dry run checked, and what refused the plan, beneath its card.
+/// The check reads the saved plan only: it says plainly that no running app
+/// was inspected. A run refused by validation shows the same check.
+fn outcome_rows(ui: &Ui, p: Paint, slug: &str, plan: &RunPlan) -> Vec<El> {
+    let Some(outcome) = ui.skills.outcomes.get(slug) else {
+        return Vec::new();
+    };
+    let check = execution::preflight(plan);
+    let dry = matches!(outcome, RunOutcome::Dry { .. });
+    let refused = matches!(outcome, RunOutcome::Failed(_)) && check.refusal.is_some();
+    if !dry && !refused {
+        return Vec::new();
+    }
+    let mut rows = vec![
+        text(&check.geometry)
+            .key("dry-geometry")
+            .font(DESCRIPTION)
+            .color(p.text())
+            .wrap()
+            .mx(METRICS.row_px),
+        text(&check.app_readiness)
+            .key("dry-app-readiness")
+            .font(DESCRIPTION)
+            .color(p.muted())
+            .wrap()
+            .mx(METRICS.row_px),
+    ];
+    if let Some(refusal) = &check.refusal {
+        rows.push(
+            text(tr_fill("Refused: {}", refusal))
+                .key("dry-refusal")
+                .font(DESCRIPTION)
+                .color(p.danger())
+                .wrap()
+                .mx(METRICS.row_px),
+        );
+    }
+    rows.push(
+        text(tr("Planned steps:"))
+            .key("dry-steps-label")
+            .font(DESCRIPTION)
+            .color(p.muted())
+            .mx(METRICS.row_px),
+    );
+    for (index, step) in check.steps.iter().enumerate() {
+        rows.push(
+            text(step.clone())
+                .key(format!("dry-step-{index}"))
+                .font(DESCRIPTION)
+                .color(p.text())
+                .wrap()
+                .mx(METRICS.row_px),
+        );
+    }
+    rows
 }
 
 fn summary(ui: &Ui, skill: &Skill) -> String {
@@ -396,4 +454,176 @@ fn skill_actions(ui: &Ui, p: Paint, slug: &str) -> El {
             ButtonKind::Secondary,
             move |ui: &mut Ui, _| delete(ui, &delete_slug),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use rune::text::TextSystem;
+    use rune::{Env, Runtime};
+
+    use super::super::super::{SCENES, Service, Ui, offscreen, on_key, poll, view};
+    use super::super::{RunCommand, RunOutcome, RunStage, Running};
+    use crate::app_settings::AppSettings;
+    use crate::apprentice::execution::{PlanStep, Progress as RunProgress};
+
+    const SIZE: (f32, f32) = (980.0, 2400.0);
+
+    fn runtime() -> Runtime<Ui> {
+        let mut state = Ui::with(AppSettings::default(), Service::Fixture(Vec::new()));
+        let (_, apply) = SCENES
+            .iter()
+            .find(|(name, _)| *name == "mac-skills-list")
+            .unwrap();
+        apply(&mut state);
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+        let mut rt = offscreen::runtime(state, view, SIZE, env, text);
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<Ui>) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 30.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn refresh(rt: &mut Runtime<Ui>) {
+        rt.invalidate();
+        settle(rt);
+    }
+
+    fn tap(rt: &mut Runtime<Ui>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    fn texts(rt: &Runtime<Ui>) -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    }
+
+    fn shows(rt: &Runtime<Ui>, expected: &str) -> bool {
+        texts(rt).iter().any(|text| text == expected)
+    }
+
+    fn recorded(rt: &Runtime<Ui>) -> &super::super::Recorded {
+        rt.state
+            .skills
+            .fixture
+            .as_ref()
+            .expect("scenes record what the pane would do")
+    }
+
+    fn planned_slug(rt: &Runtime<Ui>) -> String {
+        rt.state.skills.skills[0].slug.clone()
+    }
+
+    #[test]
+    fn a_dry_run_shows_what_was_checked() {
+        let mut rt = runtime();
+        let slug = planned_slug(&rt);
+        tap(&mut rt, "run-skill");
+        tap(&mut rt, "dry-run-skill");
+        assert_eq!(recorded(&rt).runs, [RunCommand::Dry(slug.clone())]);
+        let shown = texts(&rt);
+        for expected in [
+            "Dry run checked 3 steps",
+            "Checked display: 1512 × 982",
+            "App readiness: not checked by preflight",
+            "Planned steps:",
+            "1. Open Mail",
+            "2. Click",
+            "3. Press ⌘S",
+        ] {
+            assert!(
+                shown.iter().any(|text| text == expected),
+                "no {expected:?} in {shown:?}"
+            );
+        }
+        assert!(rt.state.skills.running.is_none());
+    }
+
+    #[test]
+    fn a_refused_dry_run_names_the_step() {
+        let mut rt = runtime();
+        rt.state.skills.skills[0].run_plan.as_mut().unwrap().steps[1] =
+            PlanStep::Click { x: 1.5, y: 0.5 };
+        refresh(&mut rt);
+        tap(&mut rt, "run-skill");
+        tap(&mut rt, "dry-run-skill");
+        assert!(
+            shows(
+                &rt,
+                "Refused: Step 2 has a coordinate outside the recorded display"
+            ),
+            "{:?}",
+            texts(&rt)
+        );
+        assert!(shows(&rt, "2. Click"), "{:?}", texts(&rt));
+    }
+
+    #[test]
+    fn the_run_thread_waits_before_numbering_its_first_step() {
+        let mut rt = runtime();
+        let slug = planned_slug(&rt);
+        tap(&mut rt, "run-skill");
+        tap(&mut rt, "confirm-run-skill");
+        let (send, rx) = mpsc::channel();
+        rt.state.skills.running = Some(Running {
+            slug: slug.clone(),
+            stage: RunStage::Starting,
+            rx: Some(rx),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        send.send(RunProgress::READY).unwrap();
+        refresh(&mut rt);
+        assert!(shows(&rt, "Starting…"), "{:?}", texts(&rt));
+        assert!(!shows(&rt, "Step 0 of 0"), "{:?}", texts(&rt));
+
+        send.send(RunProgress::Step { n: 1, of: 3 }).unwrap();
+        refresh(&mut rt);
+        assert!(shows(&rt, "Step 1 of 3"), "{:?}", texts(&rt));
+    }
+
+    #[test]
+    fn a_failed_step_is_numbered_before_its_reason() {
+        let mut rt = runtime();
+        let slug = planned_slug(&rt);
+        tap(&mut rt, "run-skill");
+        tap(&mut rt, "confirm-run-skill");
+        assert_eq!(recorded(&rt).runs, [RunCommand::Run(slug.clone())]);
+        let (send, rx) = mpsc::channel();
+        rt.state.skills.running = Some(Running {
+            slug: slug.clone(),
+            stage: RunStage::Starting,
+            rx: Some(rx),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        send.send(RunProgress::Failed("Step 2 failed: can't press it".into()))
+            .unwrap();
+        refresh(&mut rt);
+        assert_eq!(
+            rt.state.skills.outcomes.get(&slug),
+            Some(&RunOutcome::Failed("Step 2 failed: can't press it".into()))
+        );
+        assert!(
+            shows(&rt, "Couldn't run: Step 2 failed: can't press it"),
+            "{:?}",
+            texts(&rt)
+        );
+    }
 }

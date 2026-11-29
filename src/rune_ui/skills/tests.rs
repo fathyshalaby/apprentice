@@ -10,8 +10,9 @@ use rune::{Env, Runtime, TextEdit};
 use super::super::{Pane, SCENES, Service, Ui, offscreen, on_key, poll, view};
 use super::Recorded;
 use crate::app_settings::{AppSettings, ModelChoice};
+use crate::apprentice::evidence::{Exclusions, FrameInfo, Line, Overview, Thin};
 use crate::apprentice::lessons::Media;
-use crate::apprentice::store::Store;
+use crate::apprentice::store::{Draft, Provenance, Store};
 use crate::capture_host::{CaptureCommand, CaptureTarget};
 
 /// Tall enough that every card of a scene is on screen.
@@ -380,6 +381,173 @@ fn none_clears_the_saved_choice_without_running_a_model() {
 }
 
 #[test]
+fn evidence_review_excludes_lines_and_frames_before_drafting() {
+    let mut rt = runtime("mac-skills-lesson");
+    rt.state.skills.review = Some(super::Review {
+        lesson: "lesson-1".into(),
+        overview: Overview {
+            lines: vec![Line {
+                id: "l000001".into(),
+                t_ms: 1_200,
+                text: "[00:01] said: pay Tracy".into(),
+            }],
+            frames: vec![FrameInfo {
+                id: "f000001".into(),
+                t_ms: 1_200,
+                file: "frames/frame-00.png".into(),
+            }],
+            thin: Thin {
+                no_narration: false,
+                no_click_names: true,
+            },
+        },
+        exclusions: Exclusions::default(),
+    });
+    refresh(&mut rt);
+    assert!(shows(&rt, "[00:01] said: pay Tracy"));
+    assert!(shows(&rt, "f000001 · 1.2s"));
+
+    tap(&mut rt, "evidence-line-l000001");
+    tap(&mut rt, "evidence-frame-f000001");
+    let review = rt.state.skills.review.as_ref().unwrap();
+    assert!(review.exclusions.excludes_line("l000001"));
+    assert!(review.exclusions.excludes_frame("f000001"));
+    assert!(
+        texts(&rt).iter().any(|copy| copy.contains("left out")),
+        "{:?}",
+        texts(&rt)
+    );
+
+    tap(&mut rt, "evidence-line-l000001");
+    assert!(
+        !rt.state
+            .skills
+            .review
+            .as_ref()
+            .unwrap()
+            .exclusions
+            .excludes_line("l000001")
+    );
+
+    tap(&mut rt, "draft-with-selection");
+    assert_eq!(recorded(&rt).drafts.len(), 1, "the selection is one draft");
+    assert!(rt.state.skills.review.is_none());
+    let kept = rt
+        .state
+        .skills
+        .drafting
+        .as_ref()
+        .and_then(|drafting| drafting.provenance.as_ref())
+        .expect("the draft records what the review let through");
+    assert_eq!(kept.excluded_frames, 1);
+    assert_eq!(kept.excluded_lines, 0);
+    assert!(
+        kept.included_lines
+            .iter()
+            .any(|line| line == "[00:01] said: File the invoice"),
+        "{kept:?}"
+    );
+    assert!(
+        !format!("{kept:?}").contains("frames/frame-00.png"),
+        "an excluded frame's file must not be copied: {kept:?}"
+    );
+}
+
+#[test]
+fn closing_review_keeps_the_selection_on_the_lesson() {
+    let mut rt = runtime("mac-skills-lesson");
+    rt.state.skills.review = Some(super::Review {
+        lesson: "lesson-1".into(),
+        overview: Overview {
+            lines: vec![Line {
+                id: "l000001".into(),
+                t_ms: 1_200,
+                text: "[00:01] said: pay Tracy".into(),
+            }],
+            frames: vec![FrameInfo {
+                id: "f000001".into(),
+                t_ms: 1_200,
+                file: "frames/frame-00.png".into(),
+            }],
+            thin: Thin {
+                no_narration: false,
+                no_click_names: true,
+            },
+        },
+        exclusions: Exclusions::default(),
+    });
+    refresh(&mut rt);
+    tap(&mut rt, "evidence-line-l000001");
+    tap(&mut rt, "close-evidence-review");
+    assert!(rt.state.skills.review.is_none());
+    assert!(
+        rt.state
+            .skills
+            .exclusions
+            .get("lesson-1")
+            .is_some_and(|kept| kept.excludes_line("l000001")),
+        "closing the review keeps what the person left out"
+    );
+
+    tap(&mut rt, "review-evidence");
+    assert!(
+        rt.state
+            .skills
+            .review
+            .as_ref()
+            .is_some_and(|review| review.exclusions.excludes_line("l000001")),
+        "reopening restores the selection"
+    );
+}
+
+#[test]
+fn a_draft_shows_the_exact_reviewed_evidence_and_model() {
+    let rt = runtime("mac-skills-draft");
+    let shown = texts(&rt);
+    for copy in [
+        "[00:02] said: Every month I file the invoice.",
+        "[00:03] clicked Save in Finder",
+        "f000001 · 2.0s",
+        "The model read 2 lines and 1 screenshots; you left out 1 lines and 1 screenshots",
+        "Model: ollama:gemma4:12b",
+        "Draft · File the monthly invoice",
+    ] {
+        assert!(
+            shown.iter().any(|text| text == copy),
+            "no {copy:?} in {shown:?}"
+        );
+    }
+    assert!(rt.find("close-evidence-review").is_none());
+    assert!(rt.find("draft-with-selection").is_none());
+}
+
+#[test]
+fn an_edited_skill_names_its_version() {
+    let mut rt = runtime("mac-skills-list");
+    tap(&mut rt, "edit-skill");
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Editing · File the monthly invoice · version 1"),
+        "{:?}",
+        texts(&rt)
+    );
+}
+
+#[test]
+fn a_saved_skill_has_explicit_copy_buttons() {
+    let mut rt = runtime("mac-skills-list");
+    tap(&mut rt, "edit-skill");
+    for key in [
+        "copy-skill-folder",
+        "copy-skill-markdown",
+        "copy-skill-provenance",
+    ] {
+        assert!(rt.find(key).is_some(), "no {key}");
+    }
+}
+
+#[test]
 fn a_locked_pane_refuses_model_and_address_writes() {
     let mut rt = runtime("mac-skills-models");
     let model = rt.state.settings.apprentice.model.clone();
@@ -455,6 +623,7 @@ fn running(rt: &mut Runtime<Ui>, root: &std::path::Path) -> Sender<Progress> {
     pane.drafting = Some(super::Drafting {
         lesson: pane.lessons[0].id.clone(),
         stage: super::Stage::Starting,
+        provenance: None,
         rx: Some(rx),
         cancel: Arc::new(AtomicBool::new(false)),
     });
@@ -713,6 +882,44 @@ fn inputs_are_edited_in_the_draft_view() {
     tap(&mut rt, "approve-skill");
     let skills = Store::at(root.clone()).skills();
     assert_eq!(skills[0].inputs, ["The month", "The invoice email"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_approved_skill_keeps_its_provenance_when_reopened() {
+    let root = temp("saved-provenance");
+    let mut rt = runtime("mac-skills-list");
+    let store = Store::at(root.clone());
+    let draft = Draft {
+        id: "1-aaaa".into(),
+        lesson_id: "lesson-1".into(),
+        skill: rt.state.skills.skills[0].clone(),
+        evidence_text: String::new(),
+        provenance: Some(Provenance {
+            lesson_id: "lesson-1".into(),
+            lesson_created_ms: 1_763_800_000_000,
+            model: "ollama:gemma4:12b".into(),
+            included_lines: vec!["[00:01] said: File the invoice".into()],
+            excluded_lines: 0,
+            included_frames: Vec::new(),
+            excluded_frames: 0,
+            drafted_ms: 1_763_800_060_000,
+        }),
+    };
+    store.save_draft(&draft).unwrap();
+    store.approve(&draft.id, None).unwrap();
+    rt.state.skills.store = Some(store);
+    refresh(&mut rt);
+    tap(&mut rt, "edit-skill");
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|text| text == "Evidence reviewed"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|text| text == "Model: ollama:gemma4:12b"),
+        "{shown:?}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

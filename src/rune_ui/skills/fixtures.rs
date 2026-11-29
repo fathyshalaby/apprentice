@@ -7,14 +7,14 @@ use std::path::PathBuf;
 
 use super::{Notes, Recorded, SkillsPane};
 use crate::apple_intelligence::Availability;
-use crate::apprentice::evidence::Thin;
+use crate::apprentice::evidence::{FrameInfo, Line, Overview, Thin};
 use crate::apprentice::execution::{PlanFrame, PlanStep, RunPlan};
 use crate::apprentice::lessons::{Lesson, Media};
 use crate::apprentice::notice::state::{Known, RoutineState};
 use crate::apprentice::notice::watch::{FolderHealth, NoticeStatus};
 use crate::apprentice::ollama;
 use crate::apprentice::skill::{Autonomy, Skill, Step};
-use crate::apprentice::store::Draft;
+use crate::apprentice::store::{Draft, Provenance};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::rune_ui) enum Fixture {
@@ -177,6 +177,36 @@ impl SkillsPane {
                             no_click_names: true,
                         },
                         text: String::new(),
+                        overview: Some(Overview {
+                            lines: vec![
+                                Line {
+                                    id: "l000001".into(),
+                                    t_ms: 1_000,
+                                    text: "[00:01] said: File the invoice".into(),
+                                },
+                                Line {
+                                    id: "l000002".into(),
+                                    t_ms: 3_000,
+                                    text: "[00:03] clicked Save in Finder".into(),
+                                },
+                            ],
+                            frames: vec![
+                                FrameInfo {
+                                    id: "f000001".into(),
+                                    t_ms: 2_000,
+                                    file: "frames/frame-00.png".into(),
+                                },
+                                FrameInfo {
+                                    id: "f000002".into(),
+                                    t_ms: 5_000,
+                                    file: "frames/frame-01.png".into(),
+                                },
+                            ],
+                            thin: Thin {
+                                no_narration: false,
+                                no_click_names: true,
+                            },
+                        }),
                     }),
                 );
                 pane.lessons = vec![lesson];
@@ -193,6 +223,19 @@ impl SkillsPane {
                     lesson_id: "lesson-2".into(),
                     skill: invoice("lesson-2"),
                     evidence_text: "[00:02] said: Every month I file the invoice.".into(),
+                    provenance: Some(Provenance {
+                        lesson_id: "lesson-2".into(),
+                        lesson_created_ms: 1_763_800_000_000,
+                        model: "ollama:gemma4:12b".into(),
+                        included_lines: vec![
+                            "[00:02] said: Every month I file the invoice.".into(),
+                            "[00:03] clicked Save in Finder".into(),
+                        ],
+                        excluded_lines: 1,
+                        included_frames: vec!["f000001 · 2.0s".into()],
+                        excluded_frames: 1,
+                        drafted_ms: 1_763_800_060_000,
+                    }),
                 };
                 pane.editor = Some(super::draft_view::Editor::for_draft(&draft));
                 pane.lessons = vec![lesson("lesson-2", 40)];

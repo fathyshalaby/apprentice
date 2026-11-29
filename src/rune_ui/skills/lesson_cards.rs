@@ -7,7 +7,7 @@ use rune::{El, col, row, text};
 
 use super::super::Ui;
 use super::super::controls::{ButtonKind, DESCRIPTION, METRICS, Paint, button, card};
-use super::{Armed, Failure, Primary, Stage, cancel_draft, discard_lesson, draft};
+use super::{Armed, Failure, Primary, Stage, cancel_draft, discard_lesson, draft, review};
 use crate::app_settings::ModelChoice;
 use crate::apprentice::lessons::{Lesson, Media};
 use crate::desktop::i18n::{event_age, tr, tr_fill, tr_named};
@@ -166,6 +166,14 @@ fn lesson_card(ui: &Ui, p: Paint, lesson: &Lesson, primary: &Primary) -> El {
         } else {
             ButtonKind::Secondary
         };
+        let review_id = id.clone();
+        buttons = buttons.child(super::small(
+            p,
+            "review-evidence",
+            tr("Review evidence"),
+            true,
+            move |ui: &mut Ui, _| review(ui, &review_id),
+        ));
         let draft_id = id.clone();
         buttons = buttons.child(match (&choice, failed) {
             (None, _) => button(

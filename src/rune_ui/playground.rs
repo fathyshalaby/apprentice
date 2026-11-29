@@ -230,6 +230,8 @@ const PATHS: &[(&str, &str)] = &[
     #[cfg(all(target_os = "macos", hex_capture))]
     ("mac-skills-lesson", "Window/Skills/A new lesson"),
     #[cfg(all(target_os = "macos", hex_capture))]
+    ("mac-skills-evidence", "Window/Skills/Reviewing evidence"),
+    #[cfg(all(target_os = "macos", hex_capture))]
     (
         "mac-skills-draft",
         "Window/Skills/A draft with why? questions",
